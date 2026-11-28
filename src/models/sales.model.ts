@@ -217,6 +217,8 @@ const invoiceSchema = new Schema({
   /** Avoir : effet sur les quantités. « financial » : aucun ; « return » : retour physique attendu ; « billing_correction » : quantités à refacturer. */
   creditEffect: { type: String, enum: ['financial', 'return', 'billing_correction'] },
   legacyFlow: Boolean,
+  /** Coordonnées à IMPRIMER si elles ont été corrigées après validation ; `customerSnapshot` reste la donnée client. */
+  printedCustomer: { type: printedCustomer },
   /** Historique des corrections de coordonnées après validation : jamais modifié ni supprimé. */
   customerCorrections: { type: [customerCorrectionSchema], default: undefined },
 }, { timestamps: true });

@@ -14,7 +14,9 @@ export async function pdfOf(companyId: Types.ObjectId, kind: 'quotation' | 'prof
     return details ? { ...l, details } : l;
   });
   const quote = (number?: string | null, version?: number | null): [string, string][] => (number ? [['Devis', `${number}${version ? ` (version ${version})` : ''}`]] : []);
-  const common = { legacyDiscountPct: d.globalDiscountPct, customer: d.customer, lines, totals: d.totals ?? {}, notes: d.notes, terms: d.terms, paymentTerms: d.paymentTerms, deliveryTime: d.deliveryTime, deliveryAddress };
+  // Facture dont les coordonnées ont été corrigées : elles ne s'appliquent qu'à l'impression
+  const customer = d.printedCustomer ? { ...d.customer, ...d.printedCustomer } : d.customer;
+  const common = { legacyDiscountPct: d.globalDiscountPct, customer, lines, totals: d.totals ?? {}, notes: d.notes, terms: d.terms, paymentTerms: d.paymentTerms, deliveryTime: d.deliveryTime, deliveryAddress };
   switch (kind) {
     case 'quotation': return renderDocumentPdf(companyId, { ...common, layout: 'quotation', version: d.version, title: 'DEVIS', number: d.number, date: d.issueDate, secondaryDateLabel: 'Valable jusqu’au', secondaryDate: d.validUntil });
     case 'proforma': return renderDocumentPdf(companyId, { ...common, extra: quote(d.quotationNumber, d.quotationVersion), title: 'FACTURE PROFORMA', mention: 'PROFORMA', number: d.number, date: d.issueDate, secondaryDateLabel: 'Valable jusqu’au', secondaryDate: d.validUntil });
