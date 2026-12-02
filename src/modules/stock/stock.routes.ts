@@ -32,7 +32,7 @@ warehouseRoutes.delete('/:id', can('inventory:delete'), validate({ params: idPar
 const listQ = paginationQuery.extend({ warehouseId: objectId.optional(), productId: objectId.optional(), status: z.enum(['ok', 'low', 'out', 'alert']).optional() });
 const mvQ = paginationQuery.extend({ productId: objectId.optional(), warehouseId: objectId.optional(), reason: z.enum(q.MOVEMENT_REASONS).optional(), direction: z.enum(['in', 'out']).optional(), sourceId: objectId.optional(), ...dateRange });
 const exportQ = z.object({ q: z.string().max(100).optional(), warehouseId: objectId.optional(), status: z.enum(['ok', 'low', 'out', 'alert']).optional(), format: exportFormat });
-const mvExportQ = z.object({ productId: objectId.optional(), warehouseId: objectId.optional(), reason: z.enum(q.MOVEMENT_REASONS).optional(), direction: z.enum(['in', 'out']).optional(), ...dateRange, format: exportFormat });
+const mvExportQ = z.object({ productId: objectId.optional(), warehouseId: objectId.optional(), reason: z.enum(q.MOVEMENT_REASONS).optional(), direction: z.enum(['in', 'out']).optional(), sourceId: objectId.optional(), ...dateRange, format: exportFormat });
 
 export const stockRoutes = Router();
 stockRoutes.use(authenticate);

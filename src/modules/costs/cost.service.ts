@@ -23,12 +23,14 @@ export async function sheet(companyId: Id, productId: string) {
   if (!p) throw AppError.notFound('Article introuvable');
   const levels = await StockLevel.find({ companyId, productId }).populate('warehouseId', 'code name').lean();
   const history = await CostHistory.find({ companyId, productId }).sort({ at: -1 }).limit(10).lean();
+  const entry = await CostHistory.findOne({ companyId, productId, reason: { $nin: ['invoice_adjustment', 'import_costing'] } }).sort({ at: -1 }).lean();
   // Rapport financier : coût réel (CMP), sinon prix d'achat converti au taux RÉEL ; inconnu (null) sans taux réel — jamais le taux estimatif
   const purchaseReal = await realPurchaseOrNull(companyId, p);
   const cost = p.costPriceMinor ?? purchaseReal; const qty = levels.reduce((s, l) => s + l.qty, 0); const value = levels.reduce((s, l) => s + l.valueMinor, 0);
   return { productId, reference: p.reference, name: p.name, category: (p.categoryId as unknown as { name?: string } | null)?.name ?? null, purchasePriceMinor: purchaseReal, costPriceMinor: p.costPriceMinor ?? null, effectiveCostMinor: cost, salePriceMinor: p.salePriceMinor ?? 0,
     ...(cost === null ? { marginMinor: null, marginRatePct: null, markPct: null } : marginOf(cost, p.salePriceMinor ?? 0)), belowCost: cost !== null && (p.salePriceMinor ?? 0) < cost, stock: { qty, valueMinor: value, cmpMinor: qty > 0 ? Math.round(value / qty) : null, byWarehouse: levels.map((l) => ({ warehouse: (l.warehouseId as unknown as { code: string }).code, qty: l.qty, valueMinor: l.valueMinor })) },
-    lastEntry: history[0] ? { purchaseUnitCostMinor: history[0].purchaseUnitCostMinor ?? 0, extraUnitCostMinor: history[0].extraUnitCostMinor ?? 0, reason: history[0].reason, at: history[0].at } : null,
+    // Dernière ENTRÉE en stock : une régularisation de valeur ne porte ni prix d'achat ni frais par unité
+    lastEntry: entry ? { purchaseUnitCostMinor: entry.purchaseUnitCostMinor ?? 0, extraUnitCostMinor: entry.extraUnitCostMinor ?? 0, reason: entry.reason, at: entry.at } : null,
     history: history.map(historyDto) };
 }
 const historyDto = (h: { _id: Id; at?: Date | null; previousCostMinor?: number | null; newCostMinor: number; purchaseUnitCostMinor?: number | null; extraUnitCostMinor?: number | null; quantity?: number | null; reason: string; justification?: string | null; source?: { type?: string | null; number?: string | null } | null }) =>

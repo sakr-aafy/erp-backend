@@ -70,7 +70,7 @@ export async function documentStream(companyId: Id, supplierId: string, docId: s
 export const SUPPLIER_KIND_LABEL: Record<string, string> = {
   call: 'Appel téléphonique', email: 'E-mail', meeting: 'Réunion', note: 'Note interne', task: 'Tâche', reminder: 'Rappel', follow_up: 'Suivi fournisseur',
   supplier_created: 'Fournisseur créé', supplier_updated: 'Fournisseur modifié', category_changed: 'Catégorie modifiée', status_changed: 'Changement de statut', document_added: 'Document ajouté', document_removed: 'Document supprimé',
-  order_created: 'Commande créée', order_confirmed: 'Commande confirmée', receipt_validated: 'Réception validée', purchase_invoice_validated: 'Facture d’achat validée', payment_recorded: 'Règlement enregistré', import_created: 'Dossier d’importation créé',
+  order_created: 'Commande créée', order_confirmed: 'Commande confirmée', receipt_validated: 'Réception validée', purchase_invoice_validated: 'Facture d’achat validée', payment_recorded: 'Règlement enregistré', advance_recorded: 'Avance versée', cheque_cashed: 'Chèque encaissé', payment_reversed: 'Règlement annulé ou rejeté', import_created: 'Dossier d’importation créé',
 };
 export interface ActivityRow { id: string; auto: boolean; derived: boolean; editable: boolean; kind: string; kindLabel: string; title: string; description: string | null; occurredAt: Date; user: string | null; ref?: { type: string; id: string; number: string | null } }
 const actDto = (a: { _id: Id; auto?: boolean | null; kind: string; title: string; description?: string | null; occurredAt: Date; userName?: string | null }): ActivityRow => ({
@@ -86,6 +86,9 @@ const SOURCES: Source[] = [
   src('receipt_validated', 'purchases:view', GoodsReceipt, { status: 'validated' }, 'validatedAt', 'goods_receipt', (x) => `Réception validée : ${x}`),
   src('purchase_invoice_validated', 'purchases:view', PurchaseInvoice, { status: 'validated' }, 'validatedAt', 'purchase_invoice', (x) => `Facture d’achat validée : ${x}`),
   src('payment_recorded', 'treasury:view', SupplierPayment, { status: 'active' }, 'paidAt', 'supplier_payment', (x) => `Règlement enregistré : ${x}`),
+  src('advance_recorded', 'treasury:view', SupplierPayment, { status: 'active', unallocatedMinor: { $gt: 0 } }, 'createdAt', 'supplier_payment', (x) => `Avance versée : ${x}`),
+  src('cheque_cashed', 'treasury:view', SupplierPayment, { status: 'active', 'cheque.status': 'cashed' }, 'updatedAt', 'supplier_payment', (x) => `Chèque encaissé : règlement ${x}`),
+  src('payment_reversed', 'treasury:view', SupplierPayment, { status: { $in: ['cancelled', 'rejected'] } }, 'cancelledAt', 'supplier_payment', (x) => `Règlement annulé ou rejeté : ${x}`),
   src('import_created', 'imports:view', ImportFile, {}, 'createdAt', 'import_file', (x) => `Dossier d’importation créé : ${x}`),
 ];
 

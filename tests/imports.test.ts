@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import mongoose from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { binaryParser, login, makeUser, setupDb, teardownDb } from './helpers.js';
-import { J, logisticsCompany, levelOf, costOf, plusDays, api, type LCtx } from './sales.helpers.js';
+import { J, logisticsCompany, levelOf, costOf, plusDays, api, asLegacyDossier, type LCtx } from './sales.helpers.js';
 import { computeImport, toBaseMinor } from '../src/modules/imports/import.calc.js';
 import { CostHistory, GoodsReceipt, StockMovement } from '../src/models/logistics.model.js';
 import { AuditLog } from '../src/models/audit-log.model.js';
@@ -16,7 +17,7 @@ beforeAll(async () => {
 afterAll(async () => { fs.rmSync(path.resolve(process.cwd(), 'uploads', String(A.companyId)), { recursive: true, force: true }); await teardownDb(); });
 
 const dossier = async (c: LCtx, lines = [{ productId: P, quantity: 10, unitPriceMinor: 10_000 }], extra: object = {}) => {
-  const r = await c.j.post('/imports', { supplierId: c.foreignSupplierId, currency: 'EUR', lines, ...extra }); expect(r.status, JSON.stringify(r.body)).toBe(201); return r.body;
+  const r = await c.j.post('/imports', { supplierId: c.foreignSupplierId, currency: 'EUR', lines, ...extra }); expect(r.status, JSON.stringify(r.body)).toBe(201); return asLegacyDossier(c.j, r.body.id);
 };
 
 describe('conversion de devises et répartition (calcul pur)', () => {
@@ -119,7 +120,9 @@ describe('documents d’importation', () => {
     expect((await up('virus.exe', Buffer.from('MZ....'))).status).toBe(400); expect((await up('faux.pdf', Buffer.from('pas un pdf'))).status).toBe(400); expect((await up('gros.pdf', Buffer.concat([Buffer.from('%PDF-1.4'), Buffer.alloc(11 * 1024 * 1024)]))).status).toBe(413);
     const ok = await up('../../etc/Connaissement BL.pdf', Buffer.from('%PDF-1.4 contenu')); expect(ok.status).toBe(201);
     expect(ok.body.documents[0]).toMatchObject({ status: 'received', hasFile: true, fileName: 'Connaissement BL.pdf' }); // chemin neutralisé
-    const stored = fs.readdirSync(path.resolve(process.cwd(), 'uploads', String(A.companyId))); expect(stored).toHaveLength(1); expect(stored[0]).toMatch(/^[0-9a-f]{32}\.pdf$/); // nom aléatoire
+    // Fichier conservé dans MongoDB (sauvegardé avec la base), jamais sur le disque du serveur
+    const stored = await mongoose.connection.db!.collection('importFiles.files').find({ 'metadata.companyId': A.companyId }).toArray(); expect(stored.map((x) => x['filename'])).toEqual(['Connaissement BL.pdf']);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'uploads', String(A.companyId)))).toBe(false);
     const dl = await api().get(`/api/v1/imports/${d.id}/documents/${doc.id}/file`).set('Authorization', `Bearer ${A.token}`).buffer().parse(binaryParser);
     expect(dl.status).toBe(200); expect((dl.body as Buffer).toString()).toBe('%PDF-1.4 contenu'); expect(dl.headers['content-disposition']).toMatch(/attachment/); expect(dl.headers['x-content-type-options']).toBe('nosniff');
     await makeUser(A.companyId, 'nodl@a.test', ['imports:create']); expect((await J((await login('nodl@a.test')).token).get(`/imports/${d.id}/documents/${doc.id}/file`)).status).toBe(403);

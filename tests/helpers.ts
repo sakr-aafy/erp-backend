@@ -58,9 +58,28 @@ export async function seedVat(companyId: mongoose.Types.ObjectId, rules: { code:
   }
 }
 
-/** Extrait le texte d'un PDF non compressé (pdfkit en test) : concatène les chaînes hexadécimales des opérateurs TJ. */
+/**
+ * Extrait le texte d'un PDF non compressé (pdfkit en test) : une ligne par opérateur TJ. Les polices standard écrivent des
+ * octets Latin-1 ; les polices incorporées écrivent des numéros de glyphes, traduits par leur table ToUnicode.
+ */
 export function pdfText(buf: Buffer): string {
-  const out: string[] = [];
-  for (const m of buf.toString('latin1').matchAll(/\[(.*?)\]\s*TJ/g)) out.push([...m[1]!.matchAll(/<([0-9a-fA-F]*)>/g)].map((h) => Buffer.from(h[1]!, 'hex').toString('latin1')).join(''));
+  const raw = buf.toString('latin1');
+  const objects = new Map([...raw.matchAll(/(?:^|\n)(\d+) 0 obj\r?\n([\s\S]*?)\r?\nendobj/g)].map((m) => [m[1]!, m[2]!]));
+  const utf16 = (hex: string) => (hex.match(/.{4}/g) ?? []).map((h) => String.fromCharCode(parseInt(h, 16))).join('');
+  const cmaps = new Map<string, Map<number, string>>();
+  for (const r of raw.matchAll(/\/(F\d+) (\d+) 0 R/g)) {
+    const ref = /\/ToUnicode (\d+) 0 R/.exec(objects.get(r[2]!) ?? '')?.[1]; if (!ref) continue;
+    const map = new Map<number, string>();
+    for (const block of (objects.get(ref) ?? '').matchAll(/beginbfrange([\s\S]*?)endbfrange/g))
+      for (const range of block[1]!.matchAll(/<([0-9a-fA-F]+)>\s*<[0-9a-fA-F]+>\s*\[([^\]]*)\]/g))
+        [...range[2]!.matchAll(/<([0-9a-fA-F ]+)>/g)].forEach((u, i) => map.set(parseInt(range[1]!, 16) + i, utf16(u[1]!.replace(/ /g, '')))); // une ligature donne plusieurs caractères
+    cmaps.set(r[1]!, map);
+  }
+  const out: string[] = []; let font = '';
+  for (const m of raw.matchAll(/\/(F\d+) [\d.]+ Tf|\[([^\]]*)\]\s*TJ/g)) {
+    if (m[1]) { font = m[1]; continue; }
+    const map = cmaps.get(font);
+    out.push([...m[2]!.matchAll(/<([0-9a-fA-F]*)>/g)].map((h) => (map ? (h[1]!.match(/.{4}/g) ?? []).map((g) => map.get(parseInt(g, 16)) ?? '').join('') : Buffer.from(h[1]!, 'hex').toString('latin1'))).join(''));
+  }
   return out.join('\n');
 }

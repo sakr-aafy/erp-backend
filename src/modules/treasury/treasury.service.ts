@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import type { QueryFilter, Types } from 'mongoose';
-import { BankReconciliation, TreasuryAccount, TreasuryMovement, TreasuryTransfer, type TreasuryAccountDoc, type TreasuryMovementDoc } from '../../models/finance.model.js';
+import { BankReconciliation, SupplierPayment, TreasuryAccount, TreasuryAdjustment, TreasuryMovement, TreasuryTransfer, type TreasuryAccountDoc, type TreasuryAdjustmentDoc, type TreasuryMovementDoc } from '../../models/finance.model.js';
+import { Payment } from '../../models/sales.model.js';
+import { Customer } from '../../models/customer.model.js';
+import { once, type Idem } from '../../services/idempotency.js';
 import { AppError } from '../../utils/errors.js';
 import { objectId } from '../../utils/pagination.js';
 import { withTransaction } from '../../utils/transaction.js';
@@ -14,12 +17,15 @@ type Id = Types.ObjectId;
 const signed = (m: { direction: string; amountMinor: number }) => (m.direction === 'in' ? m.amountMinor : -m.amountMinor);
 
 // ---------- Comptes ----------
-export const accountBody = z.object({
-  code: z.string().trim().min(1).max(20).regex(/^[A-Za-z0-9_.-]+$/), name: z.string().trim().min(2).max(100), type: z.enum(['bank', 'cash']), bankName: z.string().trim().max(100).optional(), iban: z.string().trim().max(40).optional(),
-  accountCode: z.string().trim().max(30).optional(), openingBalanceMinor: z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER).default(0), allowNegative: z.boolean().default(false),
-}).strict();
-export const accountUpdateBody = accountBody.partial().omit({ type: true }).strict();
-export const accountDto = (a: TreasuryAccountDoc & { _id: Id }) => ({ id: a._id.toString(), code: a.code, name: a.name, type: a.type, bankName: a.bankName ?? null, iban: a.iban ?? null, accountCode: a.accountCode ?? null,
+const balanceZ = z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER);
+const accountFields = {
+  code: z.string().trim().min(1).max(20).regex(/^[A-Za-z0-9_.-]+$/), name: z.string().trim().min(2).max(100), bankName: z.string().trim().max(100).optional(), iban: z.string().trim().max(40).optional(), rib: z.string().trim().max(40).regex(/^[\d ]*$/, 'RIB : chiffres et espaces uniquement').optional(),
+  bic: z.union([z.literal(''), z.string().trim().toUpperCase().regex(/^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/, 'Code BIC/SWIFT : 8 ou 11 caractères')]).optional(), accountCode: z.string().trim().max(30).optional(),
+};
+export const accountBody = z.object({ ...accountFields, type: z.enum(['bank', 'cash']), openingBalanceMinor: balanceZ.default(0), allowNegative: z.boolean().default(false) }).strict();
+// Modification : aucune valeur par défaut, un champ absent reste inchangé (un défaut remettrait le solde d’ouverture à zéro)
+export const accountUpdateBody = z.object({ ...accountFields, openingBalanceMinor: balanceZ, allowNegative: z.boolean() }).partial().strict();
+export const accountDto = (a: TreasuryAccountDoc & { _id: Id }) => ({ id: a._id.toString(), code: a.code, name: a.name, type: a.type, bankName: a.bankName ?? null, iban: a.iban ?? null, rib: a.rib ?? null, bic: a.bic ?? null, accountCode: a.accountCode ?? null,
   openingBalanceMinor: a.openingBalanceMinor ?? 0, balanceMinor: a.balanceMinor ?? 0, allowNegative: !!a.allowNegative, isActive: !!a.isActive, lastReconciledDate: a.lastReconciledDate ?? null, lastReconciledBalanceMinor: a.lastReconciledBalanceMinor ?? null });
 
 export async function listAccounts(companyId: Id, f: { type?: string | undefined; active?: boolean | undefined } = {}) {
@@ -85,18 +91,25 @@ export async function statement(companyId: Id, accountId: string, from?: Date, t
 }
 
 // ---------- Virements internes ----------
-export const transferBody = z.object({ fromAccountId: objectId, toAccountId: objectId, amountMinor: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), date: z.coerce.date().optional(), note: z.string().trim().max(300).optional() }).strict();
-const trDto = (t: { _id: Id; number: string; fromAccountId: Id; toAccountId: Id; amountMinor: number; date: Date; note?: string | null | undefined; status: string; cancelReason?: string | null | undefined }) => ({ id: t._id.toString(), number: t.number, fromAccountId: t.fromAccountId.toString(), toAccountId: t.toAccountId.toString(), amountMinor: t.amountMinor, date: t.date, note: t.note ?? null, status: t.status, cancelReason: t.cancelReason ?? null });
-export async function createTransfer(companyId: Id, userId: Id, b: z.infer<typeof transferBody>) {
+export const TRANSFER_METHODS = ['deposit', 'transfer', 'cash', 'check', 'other'] as const;
+export const transferBody = z.object({ fromAccountId: objectId, toAccountId: objectId, amountMinor: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), date: z.coerce.date().optional(), note: z.string().trim().max(300).optional(),
+  method: z.enum(TRANSFER_METHODS).optional(), reference: z.string().trim().max(100).optional() }).strict();
+const trDto = (t: { _id: Id; number: string; fromAccountId: Id; toAccountId: Id; amountMinor: number; date: Date; note?: string | null | undefined; method?: string | null | undefined; reference?: string | null | undefined; status: string; cancelReason?: string | null | undefined; cancelledAt?: Date | null | undefined }) => ({ id: t._id.toString(), number: t.number, fromAccountId: t.fromAccountId.toString(), toAccountId: t.toAccountId.toString(), amountMinor: t.amountMinor, date: t.date, note: t.note ?? null, method: t.method ?? null, reference: t.reference ?? null, status: t.status, cancelReason: t.cancelReason ?? null, cancelledAt: t.cancelledAt ?? null });
+/** Virement entre deux comptes de la société : deux mouvements liés dans une transaction ; ni produit ni charge ; trésorerie globale inchangée. */
+export async function createTransfer(companyId: Id, userId: Id, b: z.infer<typeof transferBody>, idem?: Idem) {
   if (b.fromAccountId === b.toAccountId) throw AppError.badRequest('Les comptes source et destination doivent être différents');
   const date = startOfDay(b.date ?? new Date()); if (date > startOfDay(new Date())) throw AppError.badRequest('Date de virement dans le futur');
   await ensureCounter(companyId, 'treasuryTransfer', date); await ensureFinanceCounters(companyId);
-  return withTransaction(async (session) => {
+  const r = await once(companyId, 'treasury-transfer', idem, async (session) => {
     const number = await nextDocumentNumber(companyId, 'treasuryTransfer', session, date);
-    const [t] = await TreasuryTransfer.create([{ companyId, number, fromAccountId: b.fromAccountId, toAccountId: b.toAccountId, amountMinor: b.amountMinor, date, note: b.note, createdBy: userId }] as never[], { session });
+    const [t] = await TreasuryTransfer.create([{ companyId, number, fromAccountId: b.fromAccountId, toAccountId: b.toAccountId, amountMinor: b.amountMinor, date, note: b.note, method: b.method ?? 'transfer', reference: b.reference, createdBy: userId }] as never[], { session });
     await emitDomainEvent('treasuryTransfer.recorded', { companyId, documentId: t!._id, session, userId, documentNumber: number });
-    return trDto(t!.toObject() as never);
+    return t!._id as Id;
   });
+  return { ...(await getTransfer(companyId, r.id.toString())), replayed: r.replayed };
+}
+export async function getTransfer(companyId: Id, id: string) {
+  const t = await TreasuryTransfer.findOne({ _id: id, companyId }).lean(); if (!t) throw AppError.notFound('Virement introuvable'); return trDto(t as never);
 }
 export async function cancelTransfer(companyId: Id, userId: Id, id: string, reason: string) {
   await ensureFinanceCounters(companyId);
@@ -170,4 +183,54 @@ export async function accountsConsistency(companyId: Id) {
   const m = new Map(sums.map((s) => [String(s._id), s.s]));
   const mismatches = accs.map((a) => ({ accountId: a._id.toString(), code: a.code, balanceMinor: a.balanceMinor ?? 0, expectedMinor: (a.openingBalanceMinor ?? 0) + (m.get(String(a._id)) ?? 0) })).filter((x) => x.balanceMinor !== x.expectedMinor);
   return { consistent: mismatches.length === 0, mismatches, accountsChecked: accs.length };
+}
+
+// ---------- Ajustements de solde ----------
+export const adjustmentBody = z.object({ accountId: objectId, direction: z.enum(['in', 'out']), amountMinor: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), date: z.coerce.date().optional(),
+  reason: z.string().trim().min(3, 'Motif obligatoire (3 caractères minimum)').max(300), reference: z.string().trim().max(100).optional() }).strict();
+const adjDto = (a: TreasuryAdjustmentDoc & { _id: Id; createdAt?: Date }) => ({ id: a._id.toString(), number: a.number, accountId: a.accountId.toString(), direction: a.direction, amountMinor: a.amountMinor, date: a.date, reason: a.reason, reference: a.reference ?? null,
+  status: a.status, cancelReason: a.cancelReason ?? null, cancelledAt: a.cancelledAt ?? null, createdAt: a.createdAt });
+export async function getAdjustment(companyId: Id, id: string) {
+  const a = await TreasuryAdjustment.findOne({ _id: id, companyId }).lean(); if (!a) throw AppError.notFound('Ajustement introuvable'); return adjDto(a as never);
+}
+/** Seule façon de corriger un solde : un mouvement motivé et tracé (le solde n’est jamais saisi directement). */
+export async function createAdjustment(companyId: Id, userId: Id, b: z.infer<typeof adjustmentBody>, idem?: Idem) {
+  const date = startOfDay(b.date ?? new Date()); if (date > startOfDay(new Date())) throw AppError.badRequest('Date d’ajustement dans le futur');
+  await ensureCounter(companyId, 'treasuryAdjustment', date); await ensureFinanceCounters(companyId);
+  const r = await once(companyId, 'treasury-adjustment', idem, async (session) => {
+    const number = await nextDocumentNumber(companyId, 'treasuryAdjustment', session, date);
+    const [a] = await TreasuryAdjustment.create([{ ...b, companyId, number, date, createdBy: userId }] as never[], { session });
+    await emitDomainEvent('treasuryAdjustment.recorded', { companyId, documentId: a!._id as Id, session, userId, documentNumber: number });
+    return a!._id as Id;
+  });
+  return { ...(await getAdjustment(companyId, r.id.toString())), replayed: r.replayed };
+}
+export async function cancelAdjustment(companyId: Id, userId: Id, id: string, reason: string) {
+  await ensureFinanceCounters(companyId);
+  await withTransaction(async (session) => {
+    const a = await TreasuryAdjustment.findOneAndUpdate({ _id: id, companyId, status: 'active' }, { status: 'cancelled', cancelledAt: new Date(), cancelledBy: userId, cancelReason: reason }, { returnDocument: 'after', session }).lean();
+    if (!a) throw AppError.conflict('Ajustement introuvable ou déjà annulé');
+    await emitDomainEvent('treasuryAdjustment.cancelled', { companyId, documentId: a._id, session, userId, documentNumber: a.number });
+  });
+  return getAdjustment(companyId, id);
+}
+
+// ---------- Fiche d'un compte ----------
+/** Solde réalisé (mouvements) et chèques en attente, tenus à part : ils ne sont pas encore sur le compte. */
+export async function accountDetail(companyId: Id, id: string) {
+  const a = await TreasuryAccount.findOne({ _id: id, companyId }).lean(); if (!a) throw AppError.notFound('Compte introuvable');
+  const [sums, incoming, outgoing] = await Promise.all([
+    TreasuryMovement.aggregate<{ _id: string; s: number; n: number }>([{ $match: { companyId, accountId: a._id } }, { $group: { _id: '$direction', s: { $sum: '$amountMinor' }, n: { $sum: 1 } } }]),
+    Payment.find({ companyId, treasuryAccountId: a._id, status: 'active', 'cheque.status': { $in: ['received', 'deposited'] } }).sort({ 'cheque.dueDate': 1 }).limit(500).lean(),
+    SupplierPayment.find({ companyId, treasuryAccountId: a._id, status: 'active', 'cheque.status': { $in: ['issued', 'deposited'] } }).sort({ 'cheque.dueDate': 1 }).limit(500).lean(),
+  ]);
+  const of = (d: string) => sums.find((x) => x._id === d);
+  const customers = new Map((await Customer.find({ companyId, _id: { $in: incoming.filter((p) => !p.customer?.name).map((p) => p.customerId) } }).select('name').lean()).map((c) => [String(c._id), c.name]));
+  const cheque = (type: 'customer_receipt' | 'supplier_payment', p: { _id: Id; number?: string | null | undefined; cheque?: { number?: string | null | undefined; dueDate?: Date | null | undefined; status?: string | null | undefined } | null | undefined }, party: string, amountMinor: number) =>
+    ({ type, id: String(p._id), number: p.number ?? null, chequeNumber: p.cheque?.number ?? null, dueDate: p.cheque?.dueDate ?? null, status: p.cheque?.status ?? null, party, amountMinor });
+  const inList = incoming.map((p) => cheque('customer_receipt', p, p.customer?.name ?? customers.get(String(p.customerId)) ?? '', p.amountMinor));
+  const outList = outgoing.map((p) => cheque('supplier_payment', p, p.supplier?.name ?? '', p.amountMinor));
+  const incomingMinor = inList.reduce((s, x) => s + x.amountMinor, 0); const outgoingMinor = outList.reduce((s, x) => s + x.amountMinor, 0);
+  return { account: accountDto(a as never), totalInMinor: of('in')?.s ?? 0, totalOutMinor: of('out')?.s ?? 0, movementCount: (of('in')?.n ?? 0) + (of('out')?.n ?? 0),
+    pending: { incoming: inList, outgoing: outList, incomingMinor, outgoingMinor, projectedMinor: (a.balanceMinor ?? 0) + incomingMinor - outgoingMinor } };
 }

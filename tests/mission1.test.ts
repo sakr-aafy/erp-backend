@@ -285,9 +285,9 @@ describe('remises', () => {
     const dupQ = await quote([line(A.products.a19, 2)]); await Quotation.updateOne({ _id: dupQ.id }, { globalDiscountPct: 5 });
     const removed = await A.j.put(`/quotations/${dupQ.id}`, edit(await getQ(dupQ.id), { removeLegacyDiscount: true, syncDiscountPct: 10 })); expect(removed.body).toMatchObject({ globalDiscountPct: 0, syncDiscountPct: 10 }); expect(removed.body.totals.totalHtMinor).toBe(180_000);
   });
-  it('PDF : colonne Rem.% présente avec une remise globale, absente sans aucune remise de ligne', async () => {
+  it('PDF : colonne Rem.% toujours présente (modèle de référence) ; la remise en montant reste au récapitulatif', async () => {
     const withSync = pdfText(await bin(`/quotations/${(await quote(three(), { syncDiscountPct: 5 })).id}/pdf`)); expect(withSync).toContain('Rem.%'); expect(withSync).toContain('5 %');
-    const amountOnly = pdfText(await bin(`/quotations/${(await quote(three(), { globalDiscountMinor: 20_000 })).id}/pdf`)); expect(amountOnly).not.toContain('Rem.%'); expect(amountOnly).toContain('Remise suppl\xe9mentaire');
+    const amountOnly = pdfText(await bin(`/quotations/${(await quote(three(), { globalDiscountMinor: 20_000 })).id}/pdf`)); expect(amountOnly).toContain('Rem.%'); expect(amountOnly.split('\n')).toContain('–'); expect(amountOnly).not.toContain('5 %'); expect(amountOnly).toContain('Remise suppl\xe9mentaire');
   });
 });
 
@@ -306,7 +306,7 @@ describe('versions d’un devis', () => {
     const q = await quote([line(A.products.a19, 1)], { deliveryTime: '4 à 6 semaines après confirmation', paymentTerms: '30 jours' });
     expect((await sendQuote(A.j, q.id)).body).toMatchObject({ status: 'sent', version: 1, editable: false });
     const v1pdf = await bin(`/quotations/${q.id}/versions/1/pdf`);
-    expect(pdfText(v1pdf)).toContain('Version 1'); expect(pdfText(v1pdf)).toContain('D\xe9lai de livraison : 4 \xe0 6 semaines apr\xe8s confirmation');
+    expect(pdfText(v1pdf)).toContain('Version :  1'); expect(pdfText(v1pdf)).toContain('D\xe9lai de livraison : \n4 \xe0 6 semaines apr\xe8s confirmation');
     expect((await A.j.put(`/quotations/${q.id}`, edit(await getQ(q.id)))).status).toBe(409);
     expect((await A.j.del(`/quotations/${q.id}`)).status).toBe(409);
     // référentiels modifiés après l'envoi : la version figée ne change pas

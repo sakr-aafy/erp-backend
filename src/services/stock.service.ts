@@ -15,6 +15,8 @@ export interface MovementInput {
   /** Répartition du coût pour l'historique (achat / frais annexes par unité). */
   costInfo?: { purchaseUnitMinor: number; extraUnitMinor: number } | undefined;
   serials?: string[] | undefined; allowNegative?: boolean | undefined; note?: string | undefined; touchCost?: boolean | undefined;
+  /** Origine à inscrire dans l'historique du coût lorsqu'elle ne découle pas du motif. */
+  costReason?: 'import_costing' | undefined;
 }
 export interface MovementResult { movement: Awaited<ReturnType<typeof StockMovement.create>>[number] | null; duplicate: boolean; skipped?: 'service'; belowMin: boolean }
 
@@ -137,5 +139,65 @@ async function refreshCost(inp: MovementInput, product: { _id: Id; costPriceMino
   if (prev === newCost) return;
   await Product.updateOne({ _id: product._id }, { costPriceMinor: newCost }, { session: inp.session });
   await CostHistory.create([{ companyId: inp.companyId, productId: product._id, previousCostMinor: prev, newCostMinor: newCost, purchaseUnitCostMinor: inp.costInfo?.purchaseUnitMinor ?? 0, extraUnitCostMinor: inp.costInfo?.extraUnitMinor ?? 0,
-    quantity: inp.quantity, reason: inp.reason === 'import' ? 'import_integration' : 'goods_receipt', source: inp.source, userId: inp.userId }] as never[], { session: inp.session });
+    quantity: inp.quantity, reason: inp.costReason ?? (inp.reason === 'import' ? 'import_integration' : inp.reason === 'valuation_adjustment' ? 'invoice_adjustment' : 'goods_receipt'), source: inp.source, userId: inp.userId }] as never[], { session: inp.session });
+}
+
+/**
+ * Régularisation de la VALEUR d'une entrée provisoire (facture reçue après la marchandise), sans mouvement de quantité.
+ * Seule la part de la quantité visée encore en stock corrige le coût moyen (magasin de réception d'abord) ; le reste est un
+ * écart signalé. Les sorties passées ne sont jamais réévaluées. Doit être appelé DANS une transaction.
+ */
+export async function adjustValue(p: { companyId: Id; session: ClientSession; userId?: Id | undefined; productId: Id; warehouseId: Id; quantity: number; deltaMinor: number; eventKey: string; source: { type: string; id: Id; number?: string | undefined }; note?: string; costReason?: 'import_costing' }) {
+  if (!p.deltaMinor) return { appliedMinor: 0, varianceMinor: 0 };
+  const product = await Product.findOne({ _id: p.productId, companyId: p.companyId }).session(p.session).lean();
+  if (!product || product.kind === 'service') return { appliedMinor: 0, varianceMinor: p.deltaMinor };
+  const levels = await StockLevel.find({ companyId: p.companyId, productId: p.productId, qty: { $gt: 0 } }).session(p.session).lean();
+  levels.sort((a, b) => Number(String(b.warehouseId) === String(p.warehouseId)) - Number(String(a.warehouseId) === String(p.warehouseId)) || b.qty - a.qty);
+  const onHand = levels.reduce((s, l) => s + l.qty, 0); const covered = Math.min(p.quantity, onHand);
+  const sign = p.deltaMinor < 0 ? -1 : 1; const target = covered >= p.quantity - 1e-9 ? Math.abs(p.deltaMinor) : proportion(Math.abs(p.deltaMinor), covered, p.quantity);
+  let left = target; let remaining = covered; let applied = 0;
+  for (const level of levels) {
+    if (left <= 0 || remaining <= 1e-9) break;
+    const q = Math.min(level.qty, remaining); let part = q >= remaining - 1e-9 ? left : proportion(left, q, remaining);
+    if (sign < 0) part = Math.min(part, level.valueMinor); // une valeur de stock ne devient jamais négative
+    remaining -= q; left -= part;
+    if (part <= 0) continue;
+    const next = level.valueMinor + sign * part;
+    const upd = await StockLevel.updateOne({ _id: level._id, qty: level.qty, valueMinor: level.valueMinor }, { $set: { valueMinor: next } }, { session: p.session });
+    if (!upd.matchedCount) throw new AppError(409, 'Le stock a changé entre-temps : réessayez', 'STOCK_CONFLICT');
+    await StockMovement.create([{ companyId: p.companyId, productId: p.productId, warehouseId: level.warehouseId, direction: sign > 0 ? 'in' : 'out', reason: 'valuation_adjustment', quantity: 0, unitCostMinor: 0, valueMinor: part,
+      qtyBefore: level.qty, qtyAfter: level.qty, valueBefore: level.valueMinor, valueAfter: next, source: p.source, note: p.note, eventKey: `${p.eventKey}:${level.warehouseId}`, userId: p.userId }] as never[], { session: p.session });
+    applied += sign * part;
+  }
+  if (applied) await refreshCost({ companyId: p.companyId, session: p.session, userId: p.userId, productId: p.productId, warehouseId: p.warehouseId, direction: 'in', quantity: covered, reason: 'valuation_adjustment', eventKey: p.eventKey, source: p.source, costReason: p.costReason }, product);
+  return { appliedMinor: applied, varianceMinor: p.deltaMinor - applied };
+}
+
+/**
+ * Régularisation de la valeur d'unités suivies par numéro de série : la part de chaque unité ENCORE EN STOCK corrige le niveau
+ * de son magasin actuel ; la part d'une unité sortie est un écart. Aucune quantité ne bouge. Dans une transaction.
+ */
+export async function adjustUnits(p: { companyId: Id; session: ClientSession; userId?: Id | undefined; productId: Id; units: { warehouseId: Id | null; deltaMinor: number }[]; eventKey: string; source: { type: string; id: Id; number?: string | undefined }; note?: string }) {
+  const out = p.units.map((u) => ({ appliedMinor: 0, varianceMinor: u.deltaMinor }));
+  const product = await Product.findOne({ _id: p.productId, companyId: p.companyId }).session(p.session).lean();
+  if (!product) return out;
+  let covered = 0; let touched = false; let anchor: Id | undefined;
+  for (const warehouseId of [...new Set(p.units.filter((u) => u.warehouseId && u.deltaMinor).map((u) => String(u.warehouseId)))]) {
+    const level = await StockLevel.findOne({ companyId: p.companyId, productId: p.productId, warehouseId }).session(p.session).lean();
+    if (!level || level.qty <= 0) continue;
+    let value = level.valueMinor;
+    p.units.forEach((u, i) => {
+      if (String(u.warehouseId) !== warehouseId || !u.deltaMinor) return;
+      const applied = Math.max(u.deltaMinor, -value); // une valeur de stock ne devient jamais négative
+      value += applied; out[i] = { appliedMinor: applied, varianceMinor: u.deltaMinor - applied }; covered++;
+    });
+    const net = value - level.valueMinor; if (!net) continue;
+    const upd = await StockLevel.updateOne({ _id: level._id, qty: level.qty, valueMinor: level.valueMinor }, { $set: { valueMinor: value } }, { session: p.session });
+    if (!upd.matchedCount) throw new AppError(409, 'Le stock a changé entre-temps : réessayez', 'STOCK_CONFLICT');
+    await StockMovement.create([{ companyId: p.companyId, productId: p.productId, warehouseId, direction: net > 0 ? 'in' : 'out', reason: 'valuation_adjustment', quantity: 0, unitCostMinor: 0, valueMinor: Math.abs(net),
+      qtyBefore: level.qty, qtyAfter: level.qty, valueBefore: level.valueMinor, valueAfter: value, source: p.source, note: p.note, eventKey: `${p.eventKey}:${warehouseId}`, userId: p.userId }] as never[], { session: p.session });
+    touched = true; anchor = level.warehouseId;
+  }
+  if (touched) await refreshCost({ companyId: p.companyId, session: p.session, userId: p.userId, productId: p.productId, warehouseId: anchor!, direction: 'in', quantity: covered, reason: 'valuation_adjustment', eventKey: p.eventKey, source: p.source, costReason: 'import_costing' }, product);
+  return out;
 }

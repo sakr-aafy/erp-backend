@@ -9,9 +9,13 @@ import { baseListQuery, idParam } from '../sales/document.http.js';
 import * as po from './order.service.js';
 import * as rc from './receipt.service.js';
 import * as pi from './invoice.service.js';
+import * as lk from './link.service.js';
+import { idemOf } from '../../services/idempotency.js';
+import { dateRange } from '../sales/document.http.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
-const supplierList = baseListQuery.omit({ customerId: true }).extend({ supplierId: objectId.optional() });
+const typed = { purchaseType: z.enum(['local', 'import']).optional(), importDossierId: objectId.optional() };
+const supplierList = baseListQuery.omit({ customerId: true }).extend({ supplierId: objectId.optional(), ...typed });
 
 export const orderRoutes = Router();
 orderRoutes.use(authenticate);
@@ -26,8 +30,8 @@ orderRoutes.post('/:id/cancel', can('purchases:validate'), validate({ params: id
 
 export const receiptRoutes = Router();
 receiptRoutes.use(authenticate);
-receiptRoutes.get('/', can('purchases:view'), validate({ query: baseListQuery.omit({ customerId: true, from: true, to: true }).extend({ status: z.enum(['draft', 'validated']).optional(), purchaseOrderId: objectId.optional() }) }), h(async (req: Request, res: Response) => res.json(await rc.list(cid(req), req.query as never))));
-receiptRoutes.post('/', can('purchases:create'), validate({ body: rc.receiptBody }), h(async (req: Request, res: Response) => { const r = await rc.create(cid(req), uid(req), req.body); await audit(req, { action: 'create', resource: 'goods-receipt', resourceId: r.id, meta: { number: r.number } }); res.status(201).json(r); }));
+receiptRoutes.get('/', can('purchases:view'), validate({ query: baseListQuery.omit({ customerId: true }).extend({ ...dateRange, ...typed, status: z.enum(['draft', 'validated']).optional(), purchaseOrderId: objectId.optional(), supplierId: objectId.optional() }) }), h(async (req: Request, res: Response) => res.json(await rc.list(cid(req), req.query as never))));
+receiptRoutes.post('/', can('purchases:create'), validate({ body: rc.receiptBody }), h(async (req: Request, res: Response) => { const r = await rc.create(cid(req), uid(req), req.body, idemOf(req)); if (!r.replayed) await audit(req, { action: 'create', resource: 'goods-receipt', resourceId: r.id, meta: { number: r.number } }); res.status(r.replayed ? 200 : 201).json(r); }));
 receiptRoutes.get('/:id', can('purchases:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await rc.get(cid(req), pid(req)))));
 receiptRoutes.put('/:id', can('purchases:update'), validate({ params: idParam, body: rc.receiptBody }), h(async (req: Request, res: Response) => { const r = await rc.update(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'goods-receipt', resourceId: r.id }); res.json(r); }));
 receiptRoutes.delete('/:id', can('purchases:delete'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const r = await rc.remove(cid(req), pid(req)); await audit(req, { action: 'delete', resource: 'goods-receipt', resourceId: pid(req), meta: { number: r.number } }); res.status(204).end(); }));
@@ -35,10 +39,21 @@ receiptRoutes.post('/:id/validate', can('purchases:validate'), validate({ params
 
 export const purchaseInvoiceRoutes = Router();
 purchaseInvoiceRoutes.use(authenticate);
-purchaseInvoiceRoutes.get('/', can('purchases:view'), validate({ query: supplierList.extend({ status: z.enum(['draft', 'validated']).optional(), sort: z.string().regex(/^-?(number|invoiceDate|createdAt)$/).optional() }) }), h(async (req: Request, res: Response) => res.json(await pi.list(cid(req), req.query as never))));
+purchaseInvoiceRoutes.get('/', can('purchases:view'), validate({ query: supplierList.extend({ status: z.enum(['draft', 'validated']).optional(), currency: z.string().trim().length(3).optional(), sort: z.string().regex(/^-?(number|invoiceDate|createdAt)$/).optional() }) }), h(async (req: Request, res: Response) => res.json(await pi.list(cid(req), req.query as never))));
 purchaseInvoiceRoutes.get('/from-order/:id', can('purchases:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await pi.draftFromOrder(cid(req), pid(req)))));
-purchaseInvoiceRoutes.post('/', can('purchases:create'), validate({ body: pi.invoiceBody }), h(async (req: Request, res: Response) => { const i = await pi.create(cid(req), uid(req), req.body); await audit(req, { action: 'create', resource: 'purchase-invoice', resourceId: i.id, meta: { supplierInvoiceNumber: i.supplierInvoiceNumber } }); res.status(201).json(i); }));
+purchaseInvoiceRoutes.get('/billable-receipts', can('purchases:view'), validate({ query: z.object({ supplierId: objectId.optional(), orderId: objectId.optional() }).strict() }), h(async (req: Request, res: Response) => res.json({ items: await pi.billableLines(cid(req), req.query as never) })));
+purchaseInvoiceRoutes.post('/draft-from-receipts', can('purchases:create'), validate({ body: pi.fromReceiptsBody }), h(async (req: Request, res: Response) => res.json(await pi.draftFromReceipts(cid(req), req.body))));
+purchaseInvoiceRoutes.post('/', can('purchases:create'), validate({ body: pi.invoiceBody }), h(async (req: Request, res: Response) => { const i = await pi.create(cid(req), uid(req), req.body, idemOf(req)); if (!i.replayed) await audit(req, { action: 'create', resource: 'purchase-invoice', resourceId: i.id, meta: { supplierInvoiceNumber: i.supplierInvoiceNumber } }); res.status(i.replayed ? 200 : 201).json(i); }));
+purchaseInvoiceRoutes.get('/:id/payments', can('purchases:view', 'treasury:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const i = await pi.getOwn(cid(req), pid(req)); res.json({ items: await pi.paymentsOf(cid(req), i._id) }); }));
 purchaseInvoiceRoutes.get('/:id', can('purchases:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await pi.get(cid(req), pid(req)))));
 purchaseInvoiceRoutes.put('/:id', can('purchases:update'), validate({ params: idParam, body: pi.invoiceBody }), h(async (req: Request, res: Response) => { const i = await pi.update(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'purchase-invoice', resourceId: i.id }); res.json(i); }));
 purchaseInvoiceRoutes.delete('/:id', can('purchases:delete'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const i = await pi.remove(cid(req), pid(req)); await audit(req, { action: 'delete', resource: 'purchase-invoice', resourceId: pid(req) }); void i; res.status(204).end(); }));
-purchaseInvoiceRoutes.post('/:id/validate', can('purchases:validate'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const i = await pi.validate(cid(req), uid(req), pid(req)); await audit(req, { action: 'validate', resource: 'purchase-invoice', resourceId: i.id, meta: { number: i.number, totalTtcMinor: i.totals.totalTtcMinor, variances: i.variances.length } }); res.json(i); }));
+purchaseInvoiceRoutes.post('/:id/validate', can('purchases:validate'), validate({ params: idParam, body: z.object({ exchangeRate: z.number().gt(0).max(1e6).optional() }).strict().optional() }), h(async (req: Request, res: Response) => { const i = await pi.validate(cid(req), uid(req), pid(req), req.body ?? {}); await audit(req, { action: 'validate', resource: 'purchase-invoice', resourceId: i.id, meta: { number: i.number, totalTtcMinor: i.totals.totalTtcMinor, variances: i.variances.length } }); res.json(i); }));
+
+/** Rapprochements manuels entre documents existants et documents associés. */
+export const purchaseLinkRoutes = Router();
+purchaseLinkRoutes.use(authenticate);
+purchaseLinkRoutes.get('/candidates', can('purchases:view'), validate({ query: lk.candidatesQuery }), h(async (req: Request, res: Response) => res.json(await lk.candidates(cid(req), req.query as never))));
+purchaseLinkRoutes.get('/related', validate({ query: lk.relatedQuery }), h(async (req: Request, res: Response) => res.json(await lk.related(cid(req), req.query as never, req.auth!.permissions))));
+purchaseLinkRoutes.post('/', can('purchases:validate'), validate({ body: lk.linkBody }), h(async (req: Request, res: Response) => { const l = await lk.create(cid(req), uid(req), req.body, idemOf(req)); if (!l.replayed) await audit(req, { action: 'reconcile', resource: 'purchase-link', resourceId: l.id, meta: { ...req.body, appliedMinor: l.appliedMinor, varianceMinor: l.varianceMinor } }); res.status(l.replayed ? 200 : 201).json(l); }));
+purchaseLinkRoutes.post('/:id/remove', can('purchases:validate'), validate({ params: idParam, body: lk.unlinkBody }), h(async (req: Request, res: Response) => { const l = await lk.remove(cid(req), uid(req), pid(req), req.body.reason); await audit(req, { action: 'unreconcile', resource: 'purchase-link', resourceId: l.id, meta: { reason: req.body.reason } }); res.json(l); }));

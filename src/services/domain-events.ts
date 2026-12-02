@@ -14,7 +14,8 @@ import { logger } from '../config/logger.js';
  */
 export type DomainEvent = 'deliveryNote.validated' | 'deliveryNote.cancelled' | 'deliveryNote.returned' | 'invoice.validated' | 'creditNote.validated' | 'payment.recorded' | 'payment.cancelled'
   | 'goodsReceipt.validated' | 'stockTransfer.validated' | 'inventory.validated'
-  | 'purchaseInvoice.validated' | 'supplierPayment.recorded' | 'supplierPayment.cancelled' | 'expense.validated' | 'expense.cancelled' | 'treasuryTransfer.recorded' | 'treasuryTransfer.cancelled' | 'treasuryMovement.recorded';
+  | 'purchaseInvoice.validated' | 'supplierPayment.recorded' | 'supplierPayment.cancelled' | 'supplierCheque.cashed' | 'supplierAdvance.applied' | 'supplierAdvance.cancelled' | 'expense.validated' | 'expense.cancelled' | 'treasuryTransfer.recorded' | 'treasuryTransfer.cancelled' | 'treasuryMovement.recorded'
+  | 'customerCheque.cashed' | 'customerAllocation.applied' | 'customerAllocation.cancelled' | 'supplierAllocation.cancelled' | 'treasuryAdjustment.recorded' | 'treasuryAdjustment.cancelled';
 export interface EventContext { companyId: Types.ObjectId; documentId: Types.ObjectId; session: ClientSession; userId?: Types.ObjectId | undefined; payload?: unknown; documentNumber?: string | undefined }
 type Handler = (ctx: EventContext) => Promise<{ movements?: number } | void>;
 const handlers = new Map<DomainEvent, { name: string; fn: Handler }[]>();

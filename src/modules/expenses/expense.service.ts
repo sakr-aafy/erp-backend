@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { assertExpenseFree } from '../imports/dossier.service.js';
 import type { QueryFilter, Types } from 'mongoose';
 import { AccountingSettings, Expense, ExpenseCategory, TreasuryAccount, type ExpenseDoc } from '../../models/finance.model.js';
 import { PAYMENT_METHODS } from '../../models/sales.model.js';
@@ -11,6 +12,7 @@ import { ensureFinanceCounters } from '../../services/accounting.service.js';
 import { startOfDay } from '../../services/fiscal.service.js';
 import { rangeFilter } from '../sales/document.http.js';
 import { removeFile, storeFile } from './file-storage.js';
+import { once, type Idem } from '../../services/idempotency.js';
 
 type Id = Types.ObjectId; type Lean = ExpenseDoc & { _id: Id; createdAt?: Date };
 
@@ -34,14 +36,16 @@ export async function removeCategory(companyId: Id, id: string) {
 export const expenseBody = z.object({ categoryId: objectId, amountMinor: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), date: z.coerce.date(), beneficiary: z.string().trim().min(2).max(150), method: z.enum(PAYMENT_METHODS),
   reference: z.string().trim().max(100).optional(), description: z.string().trim().max(1000).optional(), treasuryAccountId: objectId.optional() }).strict();
 type Body = z.infer<typeof expenseBody>;
-export const toDto = (e: Lean) => ({ id: e._id.toString(), number: e.number, categoryId: e.categoryId.toString(), categoryName: e.categoryName ?? null, amountMinor: e.amountMinor, date: e.date, beneficiary: e.beneficiary, method: e.method, reference: e.reference ?? null, description: e.description ?? null,
+/** Dépense directe : bénéficiaire facultatif, compte obligatoire ; saisie et payée en une fois. */
+export const directBody = expenseBody.extend({ beneficiary: z.string().trim().min(2).max(150).optional(), treasuryAccountId: objectId }).strict();
+export const toDto = (e: Lean) => ({ id: e._id.toString(), number: e.number, categoryId: e.categoryId.toString(), categoryName: e.categoryName ?? null, amountMinor: e.amountMinor, importedMinor: e.importedMinor ?? 0, date: e.date, beneficiary: e.beneficiary ?? null, direct: !!e.direct, method: e.method, reference: e.reference ?? null, description: e.description ?? null,
   treasuryAccountId: e.treasuryAccountId?.toString() ?? null, status: e.status, editable: e.status === 'draft' || e.status === 'rejected', rejectReason: e.rejectReason ?? null, cancelReason: e.cancelReason ?? null,
   attachments: (e.attachments ?? []).map((a) => ({ id: (a as { _id: Id })._id.toString(), name: a.originalName ?? '', size: a.size ?? 0, uploadedAt: a.uploadedAt })), createdBy: e.createdBy?.toString() ?? null,
   submittedAt: e.submittedAt ?? null, validatedAt: e.validatedAt ?? null, validatedBy: e.validatedBy?.toString() ?? null, createdAt: e.createdAt });
 
 export async function getOwn(companyId: Id, id: string) { const e = await Expense.findOne({ _id: id, companyId }).lean(); if (!e) throw AppError.notFound('Dépense introuvable'); return e as Lean; }
 export const get = async (c: Id, id: string) => toDto(await getOwn(c, id));
-const checkRefs = async (companyId: Id, b: Body) => {
+const checkRefs = async (companyId: Id, b: Omit<Body, 'beneficiary'>) => {
   const cat = await ExpenseCategory.findOne({ _id: b.categoryId, companyId }).lean(); if (!cat) throw AppError.badRequest('Catégorie introuvable'); if (cat.isActive === false) throw AppError.badRequest('Catégorie désactivée');
   if (b.treasuryAccountId && !(await TreasuryAccount.exists({ _id: b.treasuryAccountId, companyId, isActive: true }))) throw AppError.badRequest('Compte de trésorerie introuvable ou inactif');
   if (startOfDay(b.date) > startOfDay(new Date())) throw AppError.badRequest('Date de dépense dans le futur');
@@ -54,6 +58,21 @@ export async function create(companyId: Id, userId: Id, b: Body) {
     const [e] = await Expense.create([{ ...b, companyId, number, date: startOfDay(b.date), categoryName: cat.name, categoryAccountCode: cat.accountCode, createdBy: userId }] as never[], { session });
     return toDto(e!.toObject() as Lean);
   });
+}
+/**
+ * Dépense directe : création, paiement (mouvement de trésorerie) et écriture dans UNE transaction ; aucune dette ni règlement fournisseur.
+ * Réservée à qui peut à la fois saisir et valider ; le circuit brouillon → validation garde sa séparation des tâches.
+ */
+export async function createDirect(companyId: Id, userId: Id, b: z.infer<typeof directBody>, idem?: Idem) {
+  const cat = await checkRefs(companyId, b); const date = startOfDay(b.date);
+  await ensureCounter(companyId, 'expense', date); await ensureFinanceCounters(companyId);
+  const r = await once(companyId, 'direct-expense', idem, async (session) => {
+    const number = await nextDocumentNumber(companyId, 'expense', session, date);
+    const [e] = await Expense.create([{ ...b, companyId, number, date, categoryName: cat.name, categoryAccountCode: cat.accountCode, direct: true, status: 'validated', createdBy: userId, validatedAt: new Date(), validatedBy: userId }] as never[], { session });
+    await emitDomainEvent('expense.validated', { companyId, documentId: e!._id as Id, session, userId, documentNumber: number });
+    return e!._id as Id;
+  });
+  return { ...(await get(companyId, r.id.toString())), replayed: r.replayed };
 }
 /** Une dépense validée (ou annulée) n'est JAMAIS modifiable directement : correction = annulation (mouvement inverse) puis nouvelle saisie. */
 export async function update(companyId: Id, id: string, b: Body) {
@@ -95,15 +114,18 @@ export async function cancel(companyId: Id, userId: Id, id: string, reason: stri
   return withTransaction(async (session) => {
     const e = await Expense.findOneAndUpdate({ _id: id, companyId, status: 'validated' }, { status: 'cancelled', cancelledAt: new Date(), cancelledBy: userId, cancelReason: reason }, { returnDocument: 'after', session }).lean();
     if (!e) { await getOwn(companyId, id); throw AppError.conflict('Seule une dépense validée peut être annulée'); }
+    await assertExpenseFree(companyId, e._id, session); // incorporée à un coût de revient : à retirer du dossier d'abord
     await emitDomainEvent('expense.cancelled', { companyId, documentId: e._id, session, userId, documentNumber: e.number }); // 409 si le mouvement est rapproché
     return toDto(e as Lean);
   });
 }
+/** Justificatifs : tant que la dépense n’est pas validée ; une dépense directe, validée à la saisie, peut encore en recevoir. */
+const OPEN_STATUSES = ['draft', 'rejected', 'submitted'];
 export async function addAttachment(companyId: Id, id: string, file: { originalname: string; buffer: Buffer; size: number }) {
-  const cur = await getOwn(companyId, id); if (!['draft', 'rejected', 'submitted'].includes(cur.status)) throw AppError.conflict('Justificatifs non modifiables après validation');
+  const cur = await getOwn(companyId, id); if (!OPEN_STATUSES.includes(cur.status) && !(cur.direct && cur.status === 'validated')) throw AppError.conflict('Justificatifs non modifiables après validation');
   if (cur.attachments.length >= 10) throw AppError.conflict('10 justificatifs maximum');
   const f = await storeFile(companyId, 'expenses', file);
-  const e = await Expense.findOneAndUpdate({ _id: id, companyId, status: { $in: ['draft', 'rejected', 'submitted'] } }, { $push: { attachments: { originalName: f.originalName, storedName: f.storedName, ext: f.ext, size: f.size, uploadedAt: new Date() } } }, { returnDocument: 'after' }).lean();
+  const e = await Expense.findOneAndUpdate({ _id: id, companyId, $or: [{ status: { $in: OPEN_STATUSES } }, { direct: true, status: 'validated' }] } as never, { $push: { attachments: { originalName: f.originalName, storedName: f.storedName, ext: f.ext, size: f.size, uploadedAt: new Date() } } }, { returnDocument: 'after' }).lean();
   if (!e) { await removeFile(companyId, 'expenses', f.storedName); throw AppError.conflict('La dépense a changé entre-temps'); } return toDto(e as Lean);
 }
 export async function removeAttachment(companyId: Id, id: string, attId: string) {

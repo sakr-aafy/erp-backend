@@ -237,16 +237,33 @@ export const Invoice = model('Invoice', invoiceSchema);
 
 // ---- Encaissement ----
 export const PAYMENT_METHODS = ['cash', 'check', 'transfer', 'card', 'draft', 'other'] as const;
+export const CUSTOMER_CHEQUE_STATUSES = ['received', 'deposited', 'cashed', 'rejected', 'cancelled'] as const;
+/**
+ * Encaissement client : l'argent reçu (`amountMinor`), avec ou sans facture. `applications` répartit tout ou partie sur des factures
+ * (à la saisie ou plus tard) ; le reste est disponible (avance reçue). Seul l'encaissement crée un mouvement de trésorerie.
+ * Encaissements antérieurs : `invoiceId` + `allocations` (échéances), lus comme une affectation unique du montant total.
+ */
 const paymentSchema = new Schema({
-  companyId: oid('Company', true), invoiceId: oid('Invoice', true), customerId: oid('Customer', true),
+  companyId: oid('Company', true), invoiceId: oid('Invoice'), customerId: oid('Customer', true), number: String, customer: new Schema({ name: String }, { _id: false }),
   amountMinor: { type: Number, required: true, min: 1 }, method: { type: String, enum: PAYMENT_METHODS, required: true },
   paidAt: { type: Date, required: true }, reference: String, note: String, treasuryAccountId: oid('TreasuryAccount'),
-  status: { type: String, enum: ['active', 'cancelled'], default: 'active' }, cancelledAt: Date, cancelledBy: oid('User'), cancelReason: String,
-  /** Répartition sur les échéances de la facture (pour pouvoir l'annuler exactement). */
+  status: { type: String, enum: ['active', 'cancelled', 'rejected'], default: 'active' }, cancelledAt: Date, cancelledBy: oid('User'), cancelReason: String,
+  /** Encaissements antérieurs : répartition sur les échéances de `invoiceId`. */
   allocations: [new Schema({ scheduleId: Schema.Types.ObjectId, amountMinor: Number }, { _id: false })],
+  /** Affectations aux factures (jamais effacées : annulation tracée). `schedule` : parts imputées sur les échéances. */
+  applications: [new Schema({ invoiceId: oid('Invoice', true), number: String, amountMinor: { type: Number, required: true, min: 1 }, schedule: [new Schema({ scheduleId: Schema.Types.ObjectId, amountMinor: Number }, { _id: false })],
+    initial: Boolean, date: Date, status: { type: String, enum: ['active', 'cancelled'], default: 'active' }, userId: oid('User'), userName: String, cancelledAt: Date, cancelledByName: String, cancelReason: String }, { _id: true })],
+  /** Chèque reçu : la facture est réglée à la réception ; la banque n'est créditée qu'à l'encaissement. */
+  cheque: new Schema({ number: String, bank: String, issueDate: Date, dueDate: Date, depositedAt: Date, cashedAt: Date, status: { type: String, enum: CUSTOMER_CHEQUE_STATUSES },
+    history: [new Schema({ status: String, date: Date, userId: oid('User'), userName: String, note: String, at: Date }, { _id: false })] }, { _id: false }),
   createdBy: oid('User'),
 }, { timestamps: true });
 paymentSchema.index({ companyId: 1, invoiceId: 1, status: 1 });
+paymentSchema.index({ companyId: 1, 'applications.invoiceId': 1 });
+paymentSchema.index({ companyId: 1, number: 1 }, { unique: true, partialFilterExpression: { number: { $type: 'string' } } });
+paymentSchema.index({ companyId: 1, 'cheque.status': 1, 'cheque.dueDate': 1 });
+/** Un chèque d'un client (numéro + banque) ne sert qu'à un encaissement actif. */
+paymentSchema.index({ companyId: 1, customerId: 1, 'cheque.number': 1, 'cheque.bank': 1 }, { unique: true, partialFilterExpression: { 'cheque.number': { $type: 'string' }, status: 'active' } });
 paymentSchema.index({ companyId: 1, customerId: 1, paidAt: -1 });
 paymentSchema.index({ companyId: 1, status: 1, paidAt: -1 }); // rapports : encaissements par période
 export type PaymentDoc = InferSchemaType<typeof paymentSchema>;

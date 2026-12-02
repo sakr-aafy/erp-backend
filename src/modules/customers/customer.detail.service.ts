@@ -1,6 +1,7 @@
 import type { PipelineStage, QueryFilter as FilterQuery, Types } from 'mongoose';
 import { DeliveryNote, Invoice, Payment, Proforma, Quotation } from '../../models/sales.model.js';
-import { TreasuryAccount } from '../../models/finance.model.js';
+import * as receipts from '../payments/receipt.service.js';
+import { ALLOCATED_EXPR } from '../payments/receipt.lines.js';
 import { AppError } from '../../utils/errors.js';
 import { escapeRegex } from '../../utils/pagination.js';
 import { thirdPartyStatement } from '../accounting/accounting.service.js';
@@ -87,7 +88,7 @@ export async function finance(companyId: Id, customerId: string) {
         overdue: { $sum: { $cond: [{ $eq: ['$type', 'invoice'] }, { $reduce: { input: '$schedule', initialValue: 0, in: { $add: ['$$value', { $cond: [{ $lt: ['$$this.dueDate', today] }, { $max: [0, { $subtract: [{ $subtract: ['$$this.amountMinor', { $ifNull: ['$$this.paidMinor', 0] }] }, { $ifNull: ['$$this.creditedMinor', 0] }] }] }, 0] }] } } }, 0] } },
         overdueCount: { $sum: { $cond: [{ $and: [{ $eq: ['$type', 'invoice'] }, { $gt: [{ $size: { $filter: { input: '$schedule', as: 's', cond: { $and: [{ $lt: ['$$s.dueDate', today] }, { $gt: [{ $subtract: [{ $subtract: ['$$s.amountMinor', { $ifNull: ['$$s.paidMinor', 0] }] }, { $ifNull: ['$$s.creditedMinor', 0] }] }, 0] }] } } } }, 0] }] }, 1, 0] } } } },
     ] as PipelineStage[]),
-    Payment.aggregate<{ _id: null; paid: number; count: number }>([{ $match: { companyId, customerId: cid, status: 'active' } }, { $group: { _id: null, paid: { $sum: '$amountMinor' }, count: { $sum: 1 } } }]),
+    Payment.aggregate<{ _id: null; paid: number; received: number; count: number }>([{ $match: { companyId, customerId: cid, status: 'active' } }, { $group: { _id: null, paid: { $sum: ALLOCATED_EXPR }, received: { $sum: '$amountMinor' }, count: { $sum: 1 } } }]),
     Invoice.findOne({ companyId, customerId: cid, status: 'validated', type: 'invoice' }).sort({ issueDate: -1 }).select('issueDate number').lean(),
   ]);
   const i = inv[0]; const c = await getOwn(companyId, customerId); const dto = toDto(c);
@@ -95,6 +96,8 @@ export async function finance(companyId: Id, customerId: string) {
   const computed = billed - credits - paid;
   return {
     revenueHtMinor: n(i?.revenueHt), revenueTtcMinor: n(i?.revenueTtc), billedMinor: billed, creditNotesMinor: credits, paidMinor: paid, paymentsCount: pay[0]?.count ?? 0,
+    /** Reçu, et part non encore affectée (avance du client) : distincte de la dette. */
+    receivedMinor: pay[0]?.received ?? 0, availableMinor: (pay[0]?.received ?? 0) - paid,
     /** Solde officiel = solde tenu à jour par les opérations validées (factures, avoirs, encaissements). */
     balanceMinor: dto.balanceMinor, computedBalanceMinor: computed, consistent: computed === dto.balanceMinor,
     unpaidMinor: n(i?.unpaid), unpaidCount: i?.unpaidCount ?? 0, overdueMinor: n(i?.overdue), overdueInvoices: i?.overdueCount ?? 0,
@@ -112,38 +115,32 @@ export async function summary(companyId: Id, customerId: string, perms: Perms) {
   const recentDocs = kinds.length ? (await transactions(companyId, customerId, perms, { page: 1, limit: 8 })).items : [];
   let recentPayments: ReturnType<typeof paymentRow>[] = [];
   if (perms.has('invoices:view')) {
-    const ps = await Payment.find({ companyId, customerId: c._id, status: 'active' }).sort({ paidAt: -1 }).limit(5).populate('invoiceId', 'number').lean();
-    recentPayments = ps.map((p) => paymentRow(p as never, false, new Map()));
+    recentPayments = (await receipts.list(companyId, { customerId, status: 'active', page: 1, limit: 5 })).items.map((p) => paymentRow(p, false));
   }
   return { customer: dto, finance: fin, recent: { documents: recentDocs, payments: recentPayments }, allowedKinds: kinds };
 }
 
 // ---------- Paiements ----------
-const paymentRow = (p: { _id: Id; invoiceId: Id | { _id: Id; number?: string | null }; amountMinor: number; method: string; paidAt: Date; reference?: string | null; status: string; treasuryAccountId?: Id | null }, withAccount: boolean, accounts: Map<string, string>) => {
-  const inv = p.invoiceId as { _id?: Id; number?: string | null };
-  const invId = inv && typeof inv === 'object' && '_id' in inv && inv._id ? inv._id : (p.invoiceId as Id);
+const paymentRow = (p: Awaited<ReturnType<typeof receipts.get>> | Awaited<ReturnType<typeof receipts.list>>['items'][number], withAccount: boolean) => {
+  const used = p.allocations.filter((a) => p.status !== 'active' || a.status === 'active');
   return {
-    id: p._id.toString(), invoiceId: String(invId), invoiceNumber: (inv && 'number' in inv ? inv.number : null) ?? null, amountMinor: p.amountMinor, method: p.method, paidAt: p.paidAt,
-    reference: p.reference ?? null, status: p.status, account: withAccount && p.treasuryAccountId ? accounts.get(String(p.treasuryAccountId)) ?? null : null,
+    id: p.id, number: p.number, invoiceId: used[0]?.invoiceId ?? null, invoiceNumber: used.map((a) => a.number).filter(Boolean).join(', ') || null, invoices: used.map((a) => ({ id: a.invoiceId, number: a.number, amountMinor: a.amountMinor })),
+    amountMinor: p.amountMinor, allocatedMinor: p.allocatedMinor, availableMinor: p.availableMinor, method: p.method, paidAt: p.paidAt, reference: p.reference, status: p.status, chequeStatus: p.cheque?.statusLabel ?? null, account: withAccount ? p.accountName : null,
   };
 };
 
 export async function payments(companyId: Id, customerId: string, perms: Perms, q: { page: number; limit: number }) {
   const c = await getOwn(companyId, customerId);
   const fin = await finance(companyId, customerId);
-  const filter = { companyId, customerId: c._id };
-  const [items, total, unpaid] = await Promise.all([
-    Payment.find(filter).sort({ paidAt: -1, _id: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).populate('invoiceId', 'number').lean(),
-    Payment.countDocuments(filter),
+  const [found, unpaid] = await Promise.all([
+    receipts.list(companyId, { customerId, page: q.page, limit: q.limit }),
     Invoice.find({ companyId, customerId: c._id, status: 'validated', type: 'invoice', paymentStatus: { $ne: 'paid' } }).sort({ issueDate: 1 }).limit(100).select('number issueDate totals paidMinor creditedMinor paymentStatus schedule').lean(),
   ]);
   // Le compte de trésorerie n'est visible qu'avec la permission du module Trésorerie
   const withAccount = perms.has('treasury:view');
-  const accIds = withAccount ? [...new Set(items.map((p) => p.treasuryAccountId?.toString()).filter(Boolean) as string[])] : [];
-  const accounts = new Map((accIds.length ? await TreasuryAccount.find({ companyId, _id: { $in: accIds } }).select('name').lean() : []).map((a) => [a._id.toString(), a.name]));
   const today = startOfUtcDay();
   return {
-    finance: fin, items: items.map((p) => ({ ...paymentRow(p as never, withAccount, accounts), cancelledAt: p.cancelledAt ?? null })), total, page: q.page, limit: q.limit, canSeeAccounts: withAccount,
+    finance: fin, items: found.items.map((p) => ({ ...paymentRow(p, withAccount), cancelledAt: p.cancelledAt })), total: found.total, page: q.page, limit: q.limit, canSeeAccounts: withAccount,
     unpaidInvoices: unpaid.map((i) => {
       const remaining = Math.max(0, n(i.totals?.totalPayableMinor) - n(i.paidMinor) - n(i.creditedMinor));
       const due = (i.schedule ?? []).filter((s) => n(s.amountMinor) - n(s.paidMinor) - n(s.creditedMinor) > 0).sort((a, b) => +new Date(a.dueDate) - +new Date(b.dueDate))[0];

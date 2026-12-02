@@ -6,6 +6,7 @@ export const updateSettingsBody = z.object({
   currencies: z.array(z.object({ code: z.string().trim().length(3).toUpperCase(), name: z.string().max(60).optional(), symbol: z.string().max(5).optional(), decimals: z.number().int().min(0).max(6) }).strict()).min(1),
   numbering: z.array(z.object({ docType: code, prefix: z.string().max(10).default(''), padding: z.number().int().min(1).max(12).default(5), includeYear: z.boolean().default(true), resetYearly: z.boolean().default(true) }).strict()),
   supplierBlockThresholdMinor: z.number().int().min(0).nullable().optional(), // null = supprimer le seuil global
+  documentBankAccountId: z.string().regex(/^[a-f\d]{24}$/i, 'Identifiant invalide').nullable().optional(), // null = aucun pied de page bancaire
 }).partial().strict().superRefine((v, ctx) => {
   const dup = (arr: { code?: string; docType?: string }[] | undefined, key: 'code' | 'docType', path: string) => {
     const seen = new Set<string>();

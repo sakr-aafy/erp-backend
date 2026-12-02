@@ -4,6 +4,7 @@ import { addressZ, minorInt, partyFields } from '../parties/party.shared.js';
 import { objectId } from '../../utils/pagination.js';
 import { baseListQuery, boolQuery } from '../sales/document.http.js';
 import { docFields, paymentTermsDocFields } from '../sales/document.builder.js';
+import { chequeInfo } from '../payments/receipt.service.js';
 
 const schedule = z.array(z.object({ dueDate: z.coerce.date(), percent: z.number().gt(0).max(100) }).strict()).max(24)
   .refine((s) => !s.length || Math.abs(s.reduce((a, b) => a + b.percent, 0) - 100) < 0.001, 'Le total des échéances doit faire 100 %');
@@ -30,6 +31,8 @@ export const creditNoteBody = z.object({
 export const paymentBody = z.object({
   amountMinor: minorInt.refine((v) => v > 0, 'Montant positif requis'), method: z.enum(PAYMENT_METHODS), paidAt: z.coerce.date().optional(),
   reference: z.string().trim().max(100).optional(), note: z.string().trim().max(300).optional(), treasuryAccountId: objectId.optional(),
+  /** Obligatoire pour le mode « chèque » : la banque n’est créditée qu’à son encaissement. */
+  cheque: chequeInfo.optional(),
 }).strict();
 export const cancelPaymentBody = z.object({ reason: z.string().trim().min(3).max(300) }).strict();
 export const listQuery = baseListQuery.extend({
@@ -37,4 +40,4 @@ export const listQuery = baseListQuery.extend({
   overdue: boolQuery.optional(), sort: z.string().regex(/^-?(number|issueDate|createdAt)$/).optional(),
 });
 export const summaryQuery = z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional() });
-export const paymentsQuery = baseListQuery.extend({ invoiceId: objectId.optional(), status: z.enum(['active', 'cancelled']).optional() });
+export const paymentsQuery = baseListQuery.extend({ invoiceId: objectId.optional(), status: z.enum(['active', 'cancelled', 'rejected']).optional() });

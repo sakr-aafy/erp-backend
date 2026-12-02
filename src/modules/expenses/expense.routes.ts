@@ -12,6 +12,7 @@ import { EXPENSE_STATUSES } from '../../models/finance.model.js';
 import { renderTable, type ExportFormat } from '../../services/export.service.js';
 import { dateRange, idParam } from '../sales/document.http.js';
 import * as svc from './expense.service.js';
+import { idemOf } from '../../services/idempotency.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
@@ -36,11 +37,13 @@ expenseRoutes.get('/summary', can('expenses:view'), validate({ query: z.object(d
 expenseRoutes.get('/export', can('expenses:view'), validate({ query: z.object({ q: z.string().max(100).optional(), status: z.enum(EXPENSE_STATUSES).optional(), categoryId: objectId.optional(), ...dateRange, format: exportFormat }) }), h(async (req: Request, res: Response) => {
   const f = req.query as unknown as { format: ExportFormat }; const rows = await svc.listAll(cid(req), req.query as never); const s = await Setting.findOne({ companyId: cid(req) }).lean(); const d = s?.currencies.find((c) => c.code === s.baseCurrency)?.decimals ?? 3;
   const out = await renderTable(f.format, 'depenses', 'Dépenses', `${rows.length} dépense(s)`, [{ header: 'N°', key: 'n', width: 16, value: (e) => e.number }, { header: 'Date', key: 'd', width: 12, value: (e) => e.date }, { header: 'Catégorie', key: 'c', width: 20, value: (e) => e.categoryName },
-    { header: 'Bénéficiaire', key: 'b', width: 28, value: (e) => e.beneficiary }, { header: 'Montant', key: 'a', width: 14, align: 'right', value: (e) => e.amountMinor / 10 ** d }, { header: 'Statut', key: 's', width: 12, value: (e) => e.status }], rows);
+    { header: 'Bénéficiaire', key: 'b', width: 28, value: (e) => e.beneficiary ?? '' }, { header: 'Montant', key: 'a', width: 14, align: 'right', value: (e) => e.amountMinor / 10 ** d }, { header: 'Statut', key: 's', width: 12, value: (e) => e.status }], rows);
   await audit(req, { action: 'export', resource: 'expense', meta: { format: f.format, count: rows.length } });
   res.setHeader('Content-Type', out.contentType); res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`); res.setHeader('Cache-Control', 'no-store'); res.send(out.body);
 }));
 expenseRoutes.post('/', can('expenses:create'), validate({ body: svc.expenseBody }), h(async (req: Request, res: Response) => { const e = await svc.create(cid(req), uid(req), req.body); await audit(req, { action: 'create', resource: 'expense', resourceId: e.id, meta: { number: e.number, amountMinor: e.amountMinor } }); res.status(201).json(e); }));
+// Dépense directe : les droits de saisie ET de validation sont exigés
+expenseRoutes.post('/direct', can('expenses:create'), can('expenses:validate'), validate({ body: svc.directBody }), h(async (req: Request, res: Response) => { const e = await svc.createDirect(cid(req), uid(req), req.body, idemOf(req)); if (!e.replayed) await audit(req, { action: 'create-direct', resource: 'expense', resourceId: e.id, meta: { number: e.number, amountMinor: e.amountMinor, treasuryAccountId: e.treasuryAccountId } }); res.status(e.replayed ? 200 : 201).json(e); }));
 expenseRoutes.get('/:id', can('expenses:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.get(cid(req), pid(req)))));
 expenseRoutes.put('/:id', can('expenses:update'), validate({ params: idParam, body: svc.expenseBody }), h(async (req: Request, res: Response) => { const e = await svc.update(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'expense', resourceId: e.id, meta: { number: e.number } }); res.json(e); }));
 expenseRoutes.delete('/:id', can('expenses:delete'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const e = await svc.remove(cid(req), pid(req)); await audit(req, { action: 'delete', resource: 'expense', resourceId: pid(req), meta: { number: e.number } }); res.status(204).end(); }));

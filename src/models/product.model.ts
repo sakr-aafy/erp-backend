@@ -107,10 +107,23 @@ const serialSchema = new Schema(
     /** Magasin où se trouve le numéro de série (null tant qu'il n'est pas en stock) et document de sortie. */
     warehouseId: { type: Schema.Types.ObjectId, ref: 'Warehouse' },
     soldOn: { type: new Schema({ type: String, id: Schema.Types.ObjectId, number: String }, { _id: false }) },
+    // ---- Fiche machine : propres à l'unité (la fiche Article n'est pas modifiée) ----
+    brand: { type: String, trim: true }, model: { type: String, trim: true }, condition: { type: String },
+    warranty: { type: new Schema({ startDate: Date, endDate: Date, months: Number, provider: String, terms: String }, { _id: false }) },
+    /** Origine, déduite de la réception et des factures rapprochées. */
+    supplierId: { type: Schema.Types.ObjectId, ref: 'Supplier' }, importDossierId: { type: Schema.Types.ObjectId, ref: 'ImportFile' },
+    receiptId: { type: Schema.Types.ObjectId, ref: 'GoodsReceipt' }, receiptLineId: { type: Schema.Types.ObjectId }, invoiceId: { type: Schema.Types.ObjectId, ref: 'PurchaseInvoice' }, invoiceLineId: { type: Schema.Types.ObjectId },
+    purchaseDate: Date, receivedAt: Date, origin: { type: new Schema({ currency: String, unitPriceMinor: Number, rate: Number }, { _id: false }) },
+    /** Coût de revient INDIVIDUEL (devise de base), distinct du CMP de l'article, et son historique (ajout seul). */
+    cost: { type: new Schema({ purchaseMinor: Number, feesMinor: Number, totalMinor: Number, status: { type: String, enum: ['provisional', 'final'] } }, { _id: false }) },
+    costHistory: [new Schema({ at: { type: Date, default: Date.now }, reason: String, purchaseMinor: Number, feesMinor: Number, totalMinor: Number, status: String, source: { type: new Schema({ type: String, id: Schema.Types.ObjectId, number: String }, { _id: false }) }, userId: { type: Schema.Types.ObjectId, ref: 'User' } }, { _id: false })],
   },
   { timestamps: true },
 );
 serialSchema.index({ companyId: 1, productId: 1, serialNumber: 1 }, { unique: true });
+serialSchema.index({ companyId: 1, serialNumber: 1 });
+serialSchema.index({ companyId: 1, receiptId: 1 });
+serialSchema.index({ companyId: 1, importDossierId: 1 });
 export const ProductSerial = model('ProductSerial', serialSchema);
 
 // ---- Réglages de stock par magasin (emplacement, seuils) : les QUANTITÉS restent dans StockLevel (seule source de vérité) ----

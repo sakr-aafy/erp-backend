@@ -1,6 +1,7 @@
 import { AuditLog } from '../../models/audit-log.model.js';
 import { Invoice } from '../../models/sales.model.js';
-import { PurchaseInvoice, PurchaseOrder } from '../../models/logistics.model.js';
+import { ImportFile, PurchaseInvoice, PurchaseOrder } from '../../models/logistics.model.js';
+import { MONGO } from '../purchases/purchase.money.js';
 import { Expense } from '../../models/finance.model.js';
 import { Customer } from '../../models/customer.model.js';
 import { payables, receivables } from '../accounting/accounting.service.js';
@@ -38,7 +39,7 @@ const unpaidOf = async (companyId: Id) => (await Invoice.aggregate<{ n: number; 
     overdue: { $sum: { $reduce: { input: '$schedule', initialValue: 0, in: { $add: ['$$value', { $cond: [{ $lt: ['$$this.dueDate', startOfUtc(new Date())] }, { $max: [0, { $subtract: [{ $subtract: ['$$this.amountMinor', { $ifNull: ['$$this.paidMinor', 0] }] }, { $ifNull: ['$$this.creditedMinor', 0] }] }] }, 0] }] } } } } } }]))[0] ?? { n: 0, due: 0, overdue: 0 };
 const sumExpenses = async (companyId: Id, from: Date, to: Date) => (await Expense.aggregate<{ v: number }>([{ $match: { companyId, status: 'validated', date: range({ from, to }) } }, { $group: { _id: null, v: { $sum: '$amountMinor' } } }]))[0]?.v ?? 0;
 const purchaseTotals = async (companyId: Id, from: Date, to: Date) => (await PurchaseInvoice.aggregate<{ ht: number; ttc: number; n: number }>([{ $match: { companyId, status: 'validated', invoiceDate: range({ from, to }) } },
-  { $group: { _id: null, ht: { $sum: '$totals.totalHtMinor' }, ttc: { $sum: '$totals.totalTtcMinor' }, n: { $sum: 1 } } }]))[0] ?? { ht: 0, ttc: 0, n: 0 };
+  { $group: { _id: null, ht: { $sum: MONGO.baseHt }, ttc: { $sum: MONGO.baseTtc }, n: { $sum: 1 } } }]))[0] ?? { ht: 0, ttc: 0, n: 0 };
 const marginOf = async (companyId: Id, from: Date, to: Date) => { const ps = await productSales({ companyId, f: { from, to, groupBy: 'month' } }); const costed = ps.filter((p) => p.marginMinor !== null);
   return { marginMinor: costed.reduce((s, p) => s + (p.marginMinor ?? 0), 0), baseHtMinor: costed.reduce((s, p) => s + p.htMinor, 0) }; };
 async function revenueSeries(companyId: Id, from: Date, to: Date, g: GroupBy) {
@@ -71,6 +72,12 @@ export async function dashboard(companyId: Id, has: (p: string) => boolean, q: {
   if (has('purchases:view')) jobs.push((async () => {
     const [cur, prev, pay, pend] = await Promise.all([purchaseTotals(companyId, p.from, p.to), purchaseTotals(companyId, p.prevFrom, p.prevTo), payables(companyId), PurchaseOrder.countDocuments({ companyId, status: { $in: ['confirmed', 'partially_received'] } })]);
     out['purchases'] = { purchasesHt: cmp(cur.ht, prev.ht), purchasesTtc: cmp(cur.ttc, prev.ttc), invoices: cmp(cur.n, prev.n), payablesMinor: pay.totalMinor, pendingOrders: pend };
+  })());
+  // Dossiers d'importation (nouveau suivi) : un coût non finalisé n'est jamais présenté comme définitif
+  if (has('imports:view') && has('costCalculation:view')) jobs.push((async () => {
+    const sumOf = async (status: object) => (await ImportFile.aggregate<{ n: number; v: number }>([{ $match: { companyId, flow: 2, status } }, { $group: { _id: null, n: { $sum: 1 }, v: { $sum: '$totals.landedMinor' } } }]))[0] ?? { n: 0, v: 0 };
+    const [open, done, pending] = await Promise.all([sumOf({ $nin: ['finalized', 'cancelled'] }), sumOf({ $eq: 'finalized' }), ImportFile.countDocuments({ companyId, flow: 2, status: 'finalized', charges: { $elemMatch: { version: null } } })]);
+    out['imports'] = { openCount: open.n, openMinor: open.v, finalizedCount: done.n, finalizedMinor: done.v, pendingAdjustments: pending };
   })());
   if (has('expenses:view')) jobs.push((async () => { const [a, b] = await Promise.all([sumExpenses(companyId, p.from, p.to), sumExpenses(companyId, p.prevFrom, p.prevTo)]); out['expenses'] = { total: cmp(a, b) }; })());
   if (has('treasury:view')) jobs.push((async () => { const t = await position(companyId); out['treasury'] = { totalMinor: t.totalMinor, bankMinor: t.bankMinor, cashMinor: t.cashMinor, accounts: t.accounts.map((a) => ({ id: a.id, name: a.name, type: a.type, balanceMinor: a.balanceMinor })) }; })());

@@ -30,6 +30,8 @@ const settingSchema = new Schema(
     currencies: { type: [currencySchema], default: [{ code: 'TND', name: 'Dinar tunisien', symbol: 'DT', decimals: 3 }] },
     numbering: { type: [numberingSchema], default: [] },
     supplierBlockThresholdMinor: { type: Number },
+    /** Compte bancaire dont les coordonnées (banque, RIB, IBAN, BIC) figurent au pied des devis et factures. */
+    documentBankAccountId: { type: Schema.Types.ObjectId, ref: 'TreasuryAccount' },
     /** Catégories de fournisseurs proposées par défaut déjà créées : elles ne sont plus recréées ensuite (suppression respectée). */
     supplierCategoriesInitialisedAt: { type: Date },
     /** Conditions de paiement proposées déjà créées (une condition supprimée ensuite n’est pas recréée). */

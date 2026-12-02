@@ -6,7 +6,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { app, authed, binaryParser, login, makeUser, parseXlsx, pdfText, setupDb, teardownDb } from './helpers.js';
-import { J, costOf, levelOf, logisticsCompany, stockIn, stockOut, type LCtx } from './sales.helpers.js';
+import { J, asLegacyDossier, costOf, levelOf, logisticsCompany, stockIn, stockOut, type LCtx } from './sales.helpers.js';
 import { Category, Product } from '../src/models/product.model.js';
 import { Supplier } from '../src/models/supplier.model.js';
 import { Setting } from '../src/models/setting.model.js';
@@ -302,6 +302,7 @@ describe('séparation absolue : le taux estimatif n’entre dans aucune opérati
   });
   it('importation réelle à 3,42 avec frais → CMP réel ; l’estimation reste à 350 DT', async () => {
     const d = (await C.j.post('/imports', { supplierId: C.foreignSupplierId, currency: 'EUR', lines: [{ productId: p, quantity: 10, unitPriceMinor: 10_000 }] })).body;
+    await asLegacyDossier(C.j, d.id);
     expect(d.exchangeRate).toBe(3.42); expect(d.lines[0].fobBaseMinor).toBe(3_420_000); // 342 DT par unité avant frais
     await C.j.post(`/imports/${d.id}/charges`, { type: 'freight', amountMinor: 200_000, currency: 'TND' });
     for (const s of ['ordered', 'shipped', 'customs', 'arrived']) await C.j.post(`/imports/${d.id}/status`, { status: s });

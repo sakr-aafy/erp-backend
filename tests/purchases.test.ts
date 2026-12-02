@@ -95,31 +95,34 @@ describe('réceptions partielles et complètes → stock', () => {
 });
 
 describe('factures d’achat et rapprochement', () => {
-  it('on ne facture pas plus que reçu ; écart de prix consigné ; solde fournisseur ; numéro FA- ; doublon refusé', async () => {
+  it('facture avant réception complète : au plus le commandé ; écart de prix consigné ; solde fournisseur ; numéro FA- ; doublon refusé', async () => {
     const o = await confirmed(A, [{ productId: P, quantity: 10, unitPriceMinor: 10_000 }]); const r = (await receipt(A, o, [6])).body; await A.j.post(`/goods-receipts/${r.id}/validate`);
-    const draft = (await A.j.get(`/purchase-invoices/from-order/${o.id}`)).body; expect(draft.lines[0]).toMatchObject({ quantity: 6, unitPriceMinor: 10_000 });
-    const over = (await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: 'F-OVER', lines: [{ ...draft.lines[0], quantity: 7 }] })).body;
-    const rOver = await A.j.post(`/purchase-invoices/${over.id}/validate`); expect(rOver.status).toBe(409); expect(rOver.body.error.message).toMatch(/reçu/);
-    const inv = (await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: 'F-001', lines: [{ ...draft.lines[0], unitPriceMinor: 10_500 }] })).body; // prix facturé ≠ prix commandé
-    expect(inv.totals.totalHtMinor).toBe(63_000); const bal0 = (await Supplier.findById(A.supplierId))!.balanceMinor ?? 0;
+    const draft = (await A.j.get(`/purchase-invoices/from-order/${o.id}`)).body; expect(draft.lines[0]).toMatchObject({ quantity: 10, unitPriceMinor: 10_000, receipts: [{ receiptId: r.id, quantity: 6 }] });
+    const over = (await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: 'F-OVER', lines: [{ ...draft.lines[0], quantity: 11 }] })).body;
+    const rOver = await A.j.post(`/purchase-invoices/${over.id}/validate`); expect(rOver.status).toBe(409); expect(rOver.body.error.message).toMatch(/commandée restant à facturer/);
+    const six = { ...draft.lines[0], quantity: 6 };
+    const inv = (await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: 'F-001', lines: [{ ...six, unitPriceMinor: 10_500 }] })).body; // prix facturé ≠ prix commandé
+    expect(inv.totals.totalHtMinor).toBe(63_000); const bal0 = (await Supplier.findById(A.supplierId))!.balanceMinor ?? 0; const stock = await levelOf(A, P);
     const v = await A.j.post(`/purchase-invoices/${inv.id}/validate`); expect(v.status, JSON.stringify(v.body)).toBe(200);
     expect(v.body.number).toMatch(new RegExp(`^FA-${Y}-`)); expect(v.body.variances).toEqual([expect.objectContaining({ type: 'price', orderPriceMinor: 10_000, invoicePriceMinor: 10_500 })]);
     expect((await Supplier.findById(A.supplierId))!.balanceMinor).toBe(bal0 + v.body.totals.totalTtcMinor);
-    expect((await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: 'F-001' })).status).toBe(409); // même n° fournisseur
+    // la facture ne crée aucune quantité ; la valeur provisoire des 6 unités encore en stock est régularisée
+    expect(await levelOf(A, P)).toEqual({ qty: stock.qty, value: stock.value + 3_000 });
+    expect((await A.j.post('/purchase-invoices', { ...draft, supplierInvoiceNumber: ' f-001 ' })).status).toBe(409); // même n° fournisseur (casse et espaces ignorés)
     expect((await A.j.put(`/purchase-invoices/${inv.id}`, { ...draft, supplierInvoiceNumber: 'F-002' })).status).toBe(409); expect((await A.j.del(`/purchase-invoices/${inv.id}`)).status).toBe(409);
     const rec = (await A.j.get(`/purchase-orders/${o.id}/reconciliation`)).body; expect(rec.lines[0]).toMatchObject({ ordered: 10, received: 6, invoiced: 6, missing: 4, receivedNotInvoiced: 0 }); expect(rec.lines[0].flags).toEqual(expect.arrayContaining(['Reçu < commandé', 'Écart de prix']));
     expect(rec.lines[0].priceDiffMinor).toBe(3_000);
-    // le reste (4) n'est pas encore reçu : impossible de le facturer
-    expect((await A.j.get(`/purchase-invoices/from-order/${o.id}`)).body.lines).toEqual([]);
+    // le reste (4), pas encore reçu, reste facturable depuis la commande
+    expect((await A.j.get(`/purchase-invoices/from-order/${o.id}`)).body.lines).toEqual([expect.objectContaining({ quantity: 4 })]);
   });
-  it('facturation partielle cumulée ≤ reçu ; réception supplémentaire ouvre de nouveau le droit à facturer', async () => {
+  it('facturation partielle cumulée ≤ commandé ; une ligne hors commande reste possible', async () => {
     const o = await confirmed(A, [{ productId: P, quantity: 5, unitPriceMinor: 2_000 }]); const r = (await receipt(A, o, [5])).body; await A.j.post(`/goods-receipts/${r.id}/validate`);
     for (const [n, q, st] of [['G-1', 3, 200], ['G-2', 3, 409], ['G-3', 2, 200]] as [string, number, number][]) {
       const d = (await A.j.post('/purchase-invoices', { supplierId: A.supplierId, purchaseOrderId: o.id, supplierInvoiceNumber: n, lines: [{ orderLineId: o.lines[0].id, productId: P, quantity: q, unitPriceMinor: 2_000 }] })).body;
       expect((await A.j.post(`/purchase-invoices/${d.id}/validate`)).status, n).toBe(st);
     }
     expect((await A.j.get(`/purchase-orders/${o.id}/reconciliation`)).body.lines[0]).toMatchObject({ invoiced: 5, receivedNotInvoiced: 0 });
-    expect((await A.j.post('/purchase-invoices', { supplierId: A.supplierId, purchaseOrderId: o.id, supplierInvoiceNumber: 'G-4', lines: [{ productId: P, quantity: 1, unitPriceMinor: 2_000 }] })).status).toBe(400); // ligne sans orderLineId
+    expect((await A.j.post('/purchase-invoices', { supplierId: A.supplierId, purchaseOrderId: o.id, supplierInvoiceNumber: 'G-4', lines: [{ productId: P, quantity: 1, unitPriceMinor: 2_000 }] })).status).toBe(201);
   });
   it('facture sans commande : possible ; le compteur FA ne saute pas de numéro sur échec', async () => {
     const d = (await A.j.post('/purchase-invoices', { supplierId: A.supplierId, supplierInvoiceNumber: 'LIBRE-1', lines: [{ designation: 'Prestation', quantity: 1, unitPriceMinor: 5_000, vatCode: 'T19' }] })).body;

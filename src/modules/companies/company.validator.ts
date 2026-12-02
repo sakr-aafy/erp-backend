@@ -6,6 +6,8 @@ const companyFields = {
   taxId: z.string().trim().max(50).optional(),
   address: z.string().trim().max(300).optional(),
   phone: z.string().trim().max(30).optional(),
+  phone2: z.string().trim().max(30).optional(),
+  printLogo: z.boolean().optional(),
   email: z.email().optional(),
 };
 export const createCompanyBody = z.object({

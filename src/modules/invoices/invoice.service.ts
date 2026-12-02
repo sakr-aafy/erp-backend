@@ -1,5 +1,7 @@
 import { ensureFinanceCounters } from '../../services/accounting.service.js';
-import { TreasuryAccount } from '../../models/finance.model.js';
+import * as receipts from '../payments/receipt.service.js';
+import { ALLOCATED_EXPR, LINES_EXPR, byInvoice } from '../payments/receipt.lines.js';
+import type { Idem } from '../../services/idempotency.js';
 import { type ClientSession, type Model, type QueryFilter, type Types } from 'mongoose';
 import { Customer } from '../../models/customer.model.js';
 import { DeliveryNote, Invoice, Payment, Proforma, Quotation, type InvoiceDoc } from '../../models/sales.model.js';
@@ -369,56 +371,13 @@ const statusOf = (i: { totals: { totalPayableMinor?: number | null }; paidMinor?
   return due <= 0 ? 'paid' : (i.paidMinor ?? 0) + (i.creditedMinor ?? 0) > 0 ? 'partial' : 'unpaid';
 };
 
-// ---- Encaissements ----
-export async function recordPayment(companyId: Id, userId: Id, invoiceId: string, p: { amountMinor: number; method: string; paidAt?: Date | undefined; reference?: string | undefined; note?: string | undefined; treasuryAccountId?: string | undefined }) {
-  await ensureFinanceCounters(companyId);
-  return withTransaction(async (session) => {
-    const inv = await getOwn(companyId, invoiceId, session);
-    // Trésorerie : dès que la société gère des comptes, l'encaissement doit être rattaché à l'un d'eux
-    if (!p.treasuryAccountId && await TreasuryAccount.exists({ companyId, isActive: true }).session(session)) throw AppError.badRequest('Compte de trésorerie (banque ou caisse) requis pour l’encaissement');
-    if (p.treasuryAccountId && !(await TreasuryAccount.exists({ _id: p.treasuryAccountId, companyId, isActive: true }).session(session))) throw AppError.badRequest('Compte de trésorerie introuvable ou inactif');
-    if (inv.status !== 'validated' || inv.type !== 'invoice') throw AppError.conflict('Les encaissements ne concernent que les factures validées');
-    const due = toDto(inv).balanceDueMinor;
-    if (p.amountMinor > due) throw AppError.conflict(`Montant supérieur au reste à payer (${due})`);
-    // Répartition sur les échéances, de la plus ancienne à la plus récente
-    let left = p.amountMinor; const allocations: { scheduleId: Id; amountMinor: number }[] = [];
-    const sched = [...inv.schedule].sort((a, b) => a.dueDate.getTime() - b.dueDate.getTime());
-    for (const s of sched) { const open = (s.amountMinor ?? 0) - (s.paidMinor ?? 0) - (s.creditedMinor ?? 0); if (open <= 0 || left <= 0) continue; const a = Math.min(open, left); allocations.push({ scheduleId: (s as { _id: Id })._id, amountMinor: a }); left -= a; }
-    const [pay] = await Payment.create([{ companyId, invoiceId: inv._id, customerId: inv.customerId, amountMinor: p.amountMinor, method: p.method, paidAt: startOfDay(p.paidAt ?? new Date()), reference: p.reference, note: p.note, treasuryAccountId: p.treasuryAccountId, allocations, createdBy: userId }] as never[], { session });
-    // Garde de concurrence : la mise à jour n'a lieu que si le reste à payer le permet encore
-    const upd = await Invoice.findOneAndUpdate({ _id: inv._id, companyId, status: 'validated', paidMinor: inv.paidMinor ?? 0 }, { $inc: { paidMinor: p.amountMinor } }, { returnDocument: 'after', session }).lean();
-    if (!upd) throw AppError.conflict('Un autre encaissement vient d’être enregistré : réessayez');
-    for (const a of allocations) await Invoice.updateOne({ _id: inv._id, 'schedule._id': a.scheduleId }, { $inc: { 'schedule.$.paidMinor': a.amountMinor } }, { session });
-    await Invoice.updateOne({ _id: inv._id }, { paymentStatus: statusOf(upd as Lean) }, { session });
-    await Customer.updateOne({ _id: inv.customerId, companyId }, { $inc: { balanceMinor: -p.amountMinor } }, { session });
-    await emitDomainEvent('payment.recorded', { companyId, documentId: pay!._id, session, userId, payload: { invoiceId: inv._id, amountMinor: p.amountMinor, method: p.method } });
-    return { payment: paymentDto(pay!.toObject()), invoice: toDto((await Invoice.findById(inv._id).session(session).lean()) as Lean) };
-  });
-}
-/** Annulation d'un encaissement (erreur de saisie) : écriture d'annulation, rien n'est supprimé. */
-export async function cancelPayment(companyId: Id, userId: Id, paymentId: string, reason: string) {
-  await ensureFinanceCounters(companyId);
-  return withTransaction(async (session) => {
-    const pay = await Payment.findOneAndUpdate({ _id: paymentId, companyId, status: 'active' }, { status: 'cancelled', cancelledAt: new Date(), cancelledBy: userId, cancelReason: reason }, { returnDocument: 'after', session }).lean();
-    if (!pay) throw AppError.conflict('Encaissement introuvable ou déjà annulé');
-    const upd = await Invoice.findOneAndUpdate({ _id: pay.invoiceId, companyId }, { $inc: { paidMinor: -pay.amountMinor } }, { returnDocument: 'after', session }).lean();
-    for (const a of pay.allocations) await Invoice.updateOne({ _id: pay.invoiceId, 'schedule._id': a.scheduleId }, { $inc: { 'schedule.$.paidMinor': -(a.amountMinor ?? 0) } }, { session });
-    await Invoice.updateOne({ _id: pay.invoiceId }, { paymentStatus: statusOf(upd as Lean) }, { session });
-    await Customer.updateOne({ _id: pay.customerId, companyId }, { $inc: { balanceMinor: pay.amountMinor } }, { session });
-    await emitDomainEvent('payment.cancelled', { companyId, documentId: pay._id, session, userId });
-    return paymentDto(pay);
-  });
-}
-export const paymentDto = (p: { _id: Id; invoiceId: Id; customerId: Id; amountMinor: number; method: string; paidAt: Date; reference?: string | null | undefined; note?: string | null | undefined; status: string; cancelReason?: string | null | undefined; createdAt?: Date }) => ({
-  id: p._id.toString(), invoiceId: p.invoiceId.toString(), customerId: p.customerId.toString(), amountMinor: p.amountMinor, method: p.method, paidAt: p.paidAt, reference: p.reference ?? null, note: p.note ?? null,
-  status: p.status, cancelReason: p.cancelReason ?? null, createdAt: p.createdAt,
-});
-export async function listPayments(companyId: Id, f: { invoiceId?: string | undefined; customerId?: string | undefined; status?: string | undefined; from?: Date | undefined; to?: Date | undefined; page: number; limit: number }) {
-  const filter: Record<string, unknown> = { companyId };
-  if (f.invoiceId) filter.invoiceId = f.invoiceId; if (f.customerId) filter.customerId = f.customerId; if (f.status) filter.status = f.status;
-  const r = rangeFilter(f.from, f.to); if (r) filter.paidAt = r;
-  const [items, total] = await Promise.all([Payment.find(filter).sort({ paidAt: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), Payment.countDocuments(filter)]);
-  return { items: items.map(paymentDto), total, page: f.page, limit: f.limit };
+// ---------- Encaissements ----------
+/** Encaissement saisi depuis une facture : un encaissement du module Paiement, affecté en entier à cette facture. */
+export async function recordPayment(companyId: Id, userId: Id, invoiceId: string, p: Omit<receipts.ReceiptInput, 'customerId' | 'allocations'>, idem?: Idem) {
+  const inv = await getOwn(companyId, invoiceId);
+  // La clé de demande couvre aussi la facture visée : la même saisie sur une autre facture n’est pas un rejeu
+  const payment = await receipts.record(companyId, userId, { ...p, customerId: String(inv.customerId), allocations: [{ invoiceId, amountMinor: p.amountMinor }] }, { idem: idem && { key: idem.key, body: { invoiceId, ...(idem.body as object) } } });
+  return { payment, invoice: await get(companyId, invoiceId), replayed: payment.replayed };
 }
 
 /** Synthèse de la période : chiffre d'affaires, TVA collectée, impayés (factures validées moins avoirs validés). */
@@ -443,7 +402,8 @@ export async function customerBalanceCheck(companyId: Id, customerId: string) {
   const c = await Customer.findOne({ _id: customerId, companyId }).lean();
   if (!c) throw AppError.notFound('Client introuvable');
   const rows = await Invoice.aggregate<{ _id: string; payable: number }>([{ $match: { companyId, customerId: c._id, status: 'validated' } }, { $group: { _id: '$type', payable: { $sum: '$totals.totalPayableMinor' } } }]);
-  const pay = await Payment.aggregate<{ t: number }>([{ $match: { companyId, customerId: c._id, status: 'active' } }, { $group: { _id: null, t: { $sum: '$amountMinor' } } }]);
+  // Seules les affectations éteignent la dette : le disponible (avance reçue) n’entre pas dans le solde
+  const pay = await Payment.aggregate<{ t: number }>([{ $match: { companyId, customerId: c._id, status: 'active' } }, { $group: { _id: null, t: { $sum: ALLOCATED_EXPR } } }]);
   const invoices = rows.find((r) => r._id === 'invoice')?.payable ?? 0; const credits = rows.find((r) => r._id === 'credit_note')?.payable ?? 0; const payments = pay[0]?.t ?? 0;
   const computed = invoices - credits - payments;
   return { storedMinor: c.balanceMinor ?? 0, computedMinor: computed, consistent: (c.balanceMinor ?? 0) === computed, invoicesMinor: invoices, creditNotesMinor: credits, paymentsMinor: payments };
@@ -451,7 +411,7 @@ export async function customerBalanceCheck(companyId: Id, customerId: string) {
 /** Cohérence d'une facture : Σ échéances = net à payer ; Σ payé des échéances ≤ encaissé ; payé = Σ encaissements actifs. */
 export async function invoiceConsistency(companyId: Id, id: string) {
   const inv = await getOwn(companyId, id);
-  const pays = await Payment.aggregate<{ t: number }>([{ $match: { companyId, invoiceId: inv._id, status: 'active' } }, { $group: { _id: null, t: { $sum: '$amountMinor' } } }]);
+  const pays = await Payment.aggregate<{ t: number }>([{ $match: { companyId, status: 'active', ...byInvoice([inv._id]) } }, { $project: { line: LINES_EXPR } }, { $unwind: '$line' }, { $match: { 'line.invoiceId': inv._id } }, { $group: { _id: null, t: { $sum: '$line.amountMinor' } } }]);
   const scheduleTotal = inv.schedule.reduce((s, x) => s + (x.amountMinor ?? 0), 0);
   const schedulePaid = inv.schedule.reduce((s, x) => s + (x.paidMinor ?? 0), 0); const scheduleCredited = inv.schedule.reduce((s, x) => s + (x.creditedMinor ?? 0), 0);
   const credits = await Invoice.aggregate<{ t: number }>([{ $match: { companyId, creditedInvoiceId: inv._id, status: 'validated' } }, { $group: { _id: null, t: { $sum: '$totals.totalPayableMinor' } } }]);

@@ -1,5 +1,6 @@
 import type { ClientSession, Types } from 'mongoose';
 import { DeliveryNote, Invoice, Payment, Proforma, Quotation } from '../../models/sales.model.js';
+import { byInvoice } from '../payments/receipt.lines.js';
 import { AppError } from '../../utils/errors.js';
 import { withTransaction } from '../../utils/transaction.js';
 import { allocatedOf, availableToBill, netDelivered, q3, type BillableNote, type CycleLine } from '../sales/billing.js';
@@ -59,7 +60,7 @@ async function assess(companyId: Id, p: Lean, session: ClientSession | null) {
     if (i.status === 'draft') block('invoice', i, 'Facture brouillon liée : supprimez-la avant d’annuler la proforma');
     else if ((i.creditedMinor ?? 0) < (i.totals.totalPayableMinor ?? 0)) block('invoice', i, 'Émettez un avoir validé couvrant la totalité du montant de cette facture.');
   }
-  if (invoices.length && await Payment.exists({ companyId, invoiceId: { $in: invoices.map((i) => i._id) }, status: 'active' }).session(session)) warnings.push('Des encaissements restent enregistrés sur les factures créditées : le client conserve un avoir à rembourser ou à imputer.');
+  if (invoices.length && await Payment.exists({ companyId, status: 'active', ...byInvoice(invoices.map((i) => i._id)) }).session(session)) warnings.push('Des encaissements restent enregistrés sur les factures créditées : le client conserve un avoir à rembourser ou à imputer.');
   const draftDeliveries = bls.filter((x) => x.status === 'draft');
 
   // Devis associé : annulé seulement si plus rien d'actif ne s'y rattache

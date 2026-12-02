@@ -65,6 +65,7 @@ export function registerStockHandlers() {
     if (!r) return;
     let n = 0;
     for (const l of r.lines) {
+      if (!(l.quantity > 0)) continue; // ligne entièrement refusée, endommagée ou manquante : aucune entrée
       const res = await applyMovement({ companyId: ctx.companyId, session: ctx.session, userId: ctx.userId, productId: l.productId, warehouseId: r.warehouseId, direction: 'in', quantity: l.quantity, reason: r.importFileId ? 'import' : 'receipt',
         eventKey: `goodsReceipt.validated:${r._id}:${(l as { _id: unknown })._id}`, source: { type: 'goodsReceipt', id: r._id, number: r.number }, totalValueMinor: l.valueMinor ?? 0, serials: l.serials ?? undefined, touchCost: true,
         costInfo: { purchaseUnitMinor: l.unitCostMinor ?? 0, extraUnitMinor: l.extraUnitCostMinor ?? 0 } });

@@ -18,6 +18,8 @@ export const DEFAULT_SERIES: Record<string, { prefix: string; padding: number; i
   importFile: { prefix: 'IMP-', padding: 6, includeYear: true, resetYearly: true },
   supplierPayment: { prefix: 'REG-', padding: 6, includeYear: true, resetYearly: true },
   expense: { prefix: 'DEP-', padding: 6, includeYear: true, resetYearly: true },
+  customerReceipt: { prefix: 'ENC-', padding: 6, includeYear: true, resetYearly: true },
+  treasuryAdjustment: { prefix: 'AJU-', padding: 6, includeYear: true, resetYearly: true },
   treasuryTransfer: { prefix: 'VIR-', padding: 6, includeYear: true, resetYearly: true },
   reconciliation: { prefix: 'RAP-', padding: 6, includeYear: true, resetYearly: true },
   // Code client : continu, sans année (CL-00001)

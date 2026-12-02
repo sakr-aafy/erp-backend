@@ -221,7 +221,7 @@ describe('statuts, commandes et anciennes dettes', () => {
     expect(pay.finance).toMatchObject({ paidMinor: 500_000, balanceMinor: ttc - 500_000, unpaidMinor: ttc - 500_000 });
     expect(pay.unpaidInvoices).toEqual([expect.objectContaining({ id: invoice.id, paymentStatus: 'partial', remainingMinor: ttc - 500_000, overdue: true })]);
     expect(pay.items[0]).toMatchObject({ number: part.body.number, reference: 'VIR-1', amountMinor: 500_000, method: 'transfer', status: 'active', invoices: [expect.objectContaining({ id: invoice.id })] }); expect(pay.items[0].account).toMatch(/Banque/);
-    const rest = await A.j.post('/supplier-payments', { supplierId: s, treasuryAccountId: bank, method: 'check', allocations: [{ purchaseInvoiceId: invoice.id, amountMinor: ttc - 500_000 }] }); expect(rest.status).toBe(201);
+    const rest = await A.j.post('/supplier-payments', { supplierId: s, treasuryAccountId: bank, method: 'check', cheque: { number: 'CHQ-224', dueDate: new Date().toISOString().slice(0, 10) }, allocations: [{ purchaseInvoiceId: invoice.id, amountMinor: ttc - 500_000 }] }); expect(rest.status).toBe(201);
     pay = (await A.j.get(`/suppliers/${s}/payments`)).body; expect(pay.finance).toMatchObject({ balanceMinor: 0, unpaidMinor: 0, paidMinor: ttc, consistent: true }); expect(pay.unpaidInvoices).toEqual([]); expect(pay.total).toBe(2);
     expect((await A.j.get(`/suppliers/${s}`)).body).toMatchObject({ status: 'archived', balanceMinor: 0 }); // aucune réactivation nécessaire
     const st = await binary(`/suppliers/${s}/statement?format=xlsx`, A.token); expect(st.status).toBe(200); const rows = await parseXlsx(st.body); expect(rows).toHaveLength(2); expect(rows[0]).toContain('Reste dû');

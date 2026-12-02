@@ -14,3 +14,4 @@ export * from './sales.model.js';
 export * from './logistics.model.js';
 export * from './payment-term.model.js';
 export * from './finance.model.js';
+export * from './costing.model.js';

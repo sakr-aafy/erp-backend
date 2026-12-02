@@ -105,7 +105,7 @@ describe('avoirs, échéancier, paiements et soldes clients', () => {
   });
   it('annulation d’un encaissement après avoir : le reste dû est recalculé, tout reste cohérent', async () => {
     const v = await mkInvoice(A, { lines: [line(A.products.a19, 2)], schedule: plan(2) });
-    const pay = (await A.j.post(`/invoices/${v.id}/payments`, { amountMinor: 150_000, method: 'check' })).body.payment;
+    const pay = (await A.j.post(`/invoices/${v.id}/payments`, { amountMinor: 150_000, method: 'check', cheque: { number: 'CH-150', dueDate: new Date().toISOString().slice(0, 10) } })).body.payment;
     await credit(A, v.id, [{ sourceLineId: v.lines[0].id, quantity: 1 }]); // crédité 119 000
     expect((await A.j.get(`/invoices/${v.id}`)).body.balanceDueMinor).toBe(0); // 238 000 − 150 000 − 119 000 < 0 → 0, excédent
     await A.j.post(`/invoices/payments/${pay.id}/cancel`, { reason: 'Chèque rejeté' });

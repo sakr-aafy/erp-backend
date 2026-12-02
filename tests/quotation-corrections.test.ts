@@ -185,28 +185,28 @@ describe('historique des activités', () => {
   });
 });
 
-describe('PDF : affichage conditionnel de la remise', () => {
+describe('PDF : modèle de référence (huit colonnes)', () => {
   const header = (txt: string) => { const t = txt.split('\n'); const i = t.indexOf('Pos.'); return t.slice(i, i + 8); };
-  it('cas A — aucune remise : colonne entièrement absente', async () => {
+  it('cas A — aucune remise : colonne présente, tiret pour chaque ligne', async () => {
     const q = await mk([line(A.products.a19, 1), line(A.products.b13, 2)]); const txt = pdfText(await pdfOfQuote(q.id));
-    expect(header(txt).slice(0, 7)).toEqual(columns.filter((c) => c !== 'Rem.%')); expect(txt).not.toContain('Rem.'); expect(txt).not.toContain('0 %\n');
+    expect(header(txt)).toEqual(columns); expect(txt.split('\n').filter((t) => t === '–')).toHaveLength(2); expect(txt.split('\n')).not.toContain('0 %');
     expect(txt.split('\n')).toEqual(expect.arrayContaining(['10', '20', 'A19', 'B13', 'DEVIS']));
   });
   it('cas B — toutes les lignes remisées', async () => {
     const q = await mk([line(A.products.a19, 1, { discountPct: 10 }), line(A.products.b13, 1, { discountPct: 7.5 })]); const txt = pdfText(await pdfOfQuote(q.id)).split('\n');
-    expect(header(txt.join('\n'))).toEqual(columns); expect(txt).toContain('10 %'); expect(txt).toContain('7,5 %'); expect(txt).not.toContain('\x97');
+    expect(header(txt.join('\n'))).toEqual(columns); expect(txt).toContain('10 %'); expect(txt).toContain('7,5 %'); expect(txt).not.toContain('–');
   });
-  it('cas C — mélange : pourcentages réels et tiret cadratin, jamais 0 %', async () => {
+  it('cas C — mélange : pourcentages réels et tiret, jamais 0 %', async () => {
     const q = await mk([line(A.products.a19, 1, { unitPriceMinor: 200_000, discountPct: 10 }), line(A.products.c7, 1, { unitPriceMinor: 150_000 }), line(A.products.b13, 1, { unitPriceMinor: 5_200_000, discountPct: 5 })]);
     const txt = pdfText(await pdfOfQuote(q.id)).split('\n'); expect(header(txt.join('\n'))).toEqual(columns);
     const row = (ref: string) => { const i = txt.indexOf(ref); return txt.slice(i, i + 7); };
-    expect(row('A19')[4]).toBe('10 %'); expect(row('C7')[4]).toBe('\x97'); expect(row('B13')[4]).toBe('5 %'); expect(txt).not.toContain('0 %');
+    expect(row('A19')[4]).toBe('10 %'); expect(row('C7')[4]).toBe('–'); expect(row('B13')[4]).toBe('5 %'); expect(txt).not.toContain('0 %');
     for (const amount of ['180,000', '150,000', '4\xa0940,000']) expect(txt.some((t) => t.replace(/\u00a0/g, '\xa0') === amount), amount).toBe(true);
   });
-  it('remise supplémentaire en montant seule : récapitulatif uniquement, pas de colonne ; totaux identiques au serveur', async () => {
+  it('remise supplémentaire en montant seule : récapitulatif uniquement ; totaux identiques au serveur', async () => {
     for (const extra of [{ globalDiscountMinor: 5_000 }]) {
       const q = await mk([line(A.products.a19, 2)], extra); const txt = pdfText(await pdfOfQuote(q.id)).split('\n');
-      expect(txt).not.toContain('Rem.%'); expect(txt).toContain('Remise suppl\xe9mentaire');
+      expect(txt).toContain('–'); expect(txt).toContain('Remise suppl\xe9mentaire');
       const ttc = (q.totals.totalTtcMinor / 1000).toFixed(3).replace('.', ','); expect(txt.map((t) => t.replace(/\s/g, ''))).toContain(ttc.replace(/\s/g, ''));
     }
   });
@@ -215,7 +215,7 @@ describe('PDF : affichage conditionnel de la remise', () => {
     const q = await mk(Array.from({ length: 60 }, (_, i) => line(A.products.a19, 1, { designation: `${long} n° ${i + 1}`, ...(i % 7 === 0 && { discountPct: 3 }) })), { terms: 'Garantie 12 mois.', notes: 'Offre soumise à nos conditions générales.' });
     const pdf = await pdfOfQuote(q.id); const txt = pdfText(pdf); const lines = txt.split('\n');
     const pages = (pdf.toString('latin1').match(/\/Type \/Page\b/g) ?? []).length; expect(pages).toBeGreaterThan(2);
-    expect(lines.filter((t) => t === 'Désignation').length).toBeGreaterThanOrEqual(pages - 1); expect(txt).toContain('(suite)'); expect(txt).toContain(`page ${pages} / ${pages}`);
+    expect(lines.filter((t) => t === 'Désignation').length).toBeGreaterThanOrEqual(pages - 1); expect(txt).toContain('(suite)'); expect(txt).toContain(`Page ${pages} / ${pages}`);
     expect(lines).toContain('600'); expect(txt).toContain('Total TTC'); expect(txt).toContain('Garantie 12 mois.');
   });
 });

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { app, authed, binaryParser, login, makeUser, parseXlsx, setupDb, teardownDb } from './helpers.js';
-import { J, line, logisticsCompany, plusDays, quoteBody, stockIn, stockOut, today, type LCtx, acceptQuote, refuseQuote } from './sales.helpers.js';
+import { J, asLegacyDossier, line, logisticsCompany, plusDays, quoteBody, stockIn, stockOut, today, type LCtx, acceptQuote, refuseQuote } from './sales.helpers.js';
 import { AuditLog } from '../src/models/audit-log.model.js';
 import { Product } from '../src/models/product.model.js';
 import { periods } from '../src/modules/reports/reports.dashboard.js';
@@ -40,6 +40,7 @@ beforeAll(async () => {
   const e = (await A.j.post('/expenses', { categoryId: ec, amountMinor: 25_000, date: today(), beneficiary: 'Bailleur', method: 'transfer', treasuryAccountId: bank })).body; await A.j.post(`/expenses/${e.id}/submit`); expect((await A.j.post(`/expenses/${e.id}/validate`)).status).toBe(200);
   await A.j.post('/exchange-rates', { currency: 'EUR', date: '2020-01-01', rate: 3.4 });
   const imp = (await A.j.post('/imports', { supplierId: A.foreignSupplierId, currency: 'EUR', lines: [{ productId: A.products.b13, quantity: 10, unitPriceMinor: 10_000 }] })).body;
+  await asLegacyDossier(A.j, imp.id);
   await A.j.post(`/imports/${imp.id}/charges`, { type: 'freight', amountMinor: 5_000, currency: 'EUR' }); await A.j.post(`/imports/${imp.id}/charges`, { type: 'insurance', amountMinor: 1_000, currency: 'EUR' });
   await A.j.post(`/imports/${imp.id}/status`, { status: 'ordered' }); expect((await A.j.post(`/imports/${imp.id}/close`)).status).toBe(200);
   // Société B : une facture, pour vérifier l'isolation

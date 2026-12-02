@@ -8,13 +8,14 @@ export const GROUP_LABELS: Record<Group, string> = { commercial: 'Commercial', f
 export const GROUP_BY = ['day', 'week', 'month', 'quarter', 'year'] as const;
 export type GroupBy = (typeof GROUP_BY)[number];
 /** Filtres connus : chaque rapport déclare ceux qu'il utilise ; le front n'affiche que ceux-là. */
-export const FILTER_KEYS = ['period', 'groupBy', 'customerId', 'supplierId', 'productId', 'categoryId', 'warehouseId', 'status', 'currency', 'userId', 'reason', 'accountId', 'asOf'] as const;
+export const FILTER_KEYS = ['period', 'groupBy', 'customerId', 'supplierId', 'productId', 'categoryId', 'warehouseId', 'status', 'currency', 'userId', 'reason', 'accountId', 'asOf', 'importFileId', 'purchaseType'] as const;
 export type FilterKey = (typeof FILTER_KEYS)[number];
 
 export interface Filters {
   from?: Date | undefined; to?: Date | undefined; groupBy: GroupBy; asOf?: Date | undefined;
   customerId?: string | undefined; supplierId?: string | undefined; productId?: string | undefined; categoryId?: string | undefined; warehouseId?: string | undefined;
   status?: string | undefined; currency?: string | undefined; userId?: string | undefined; reason?: string | undefined; accountId?: string | undefined;
+  importFileId?: string | undefined; purchaseType?: string | undefined;
 }
 export interface Ctx { companyId: Id; f: Filters }
 export type ColType = 'text' | 'money' | 'qty' | 'int' | 'date' | 'pct';

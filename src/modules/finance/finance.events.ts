@@ -1,7 +1,7 @@
 import type { Types } from 'mongoose';
 import { Invoice, Payment } from '../../models/sales.model.js';
 import { EventLog, PurchaseInvoice } from '../../models/logistics.model.js';
-import { Expense, SupplierPayment, TreasuryMovement, TreasuryTransfer } from '../../models/finance.model.js';
+import { Expense, SupplierPayment, TreasuryAdjustment, TreasuryMovement, TreasuryTransfer } from '../../models/finance.model.js';
 import { AppError } from '../../utils/errors.js';
 import { withTransaction } from '../../utils/transaction.js';
 import { emitDomainEvent, type DomainEvent } from '../../services/domain-events.js';
@@ -43,6 +43,8 @@ export async function retryEvent(companyId: Id, userId: Id, id: string) {
     if (e.status === 'submitted') await (await import('../expenses/expense.service.js')).validate(companyId, userId, doc.toString()); else if (e.status === 'validated') await replay(companyId, userId, ev, doc, log.documentNumber); else throw gone();
   } else if (ev === 'payment.recorded') { if (!(await Payment.exists({ _id: doc, companyId, status: 'active' }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
   else if (ev === 'supplierPayment.recorded') { if (!(await SupplierPayment.exists({ _id: doc, companyId, status: 'active' }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
+  else if (ev === 'customerCheque.cashed') { if (!(await Payment.exists({ _id: doc, companyId, status: 'active', 'cheque.status': 'cashed' }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
+  else if (ev === 'treasuryAdjustment.recorded') { if (!(await TreasuryAdjustment.exists({ _id: doc, companyId, status: 'active' }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
   else if (ev === 'treasuryTransfer.recorded') { if (!(await TreasuryTransfer.exists({ _id: doc, companyId, status: 'active' }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
   else if (ev === 'treasuryMovement.recorded') { if (!(await TreasuryMovement.exists({ _id: doc, companyId }))) throw gone(); await replay(companyId, userId, ev, doc, log.documentNumber); }
   else throw AppError.badRequest('Cet événement ne peut pas être rejoué automatiquement : refaites l’opération');
@@ -71,6 +73,8 @@ export async function reconcile(companyId: Id, userId: Id) {
   await todo('supplierPayment.recorded', ['treasury'], await SupplierPayment.find({ companyId, status: 'active' }).select('number').lean());
   await todo('expense.validated', ['treasury'], await Expense.find({ companyId, status: 'validated' }).select('number').lean());
   await todo('treasuryTransfer.recorded', ['treasury'], await TreasuryTransfer.find({ companyId, status: 'active' }).select('number').lean());
+  await todo('customerCheque.cashed', ['treasury'], await Payment.find({ companyId, status: 'active', 'cheque.status': 'cashed' }).select('number').lean());
+  await todo('treasuryAdjustment.recorded', ['treasury'], await TreasuryAdjustment.find({ companyId, status: 'active' }).select('number').lean());
   await todo('treasuryMovement.recorded', ['accounting'], await TreasuryMovement.find({ companyId }).select('_id').lean());
   return { replayed, failed, accounting: await accountingConsistency(companyId), treasury: await accountsConsistency(companyId) };
 }

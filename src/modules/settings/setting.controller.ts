@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { Setting } from '../../models/setting.model.js';
+import { TreasuryAccount } from '../../models/finance.model.js';
 import { vatCatalog } from '../../services/fiscal.service.js';
 import { audit } from '../../services/audit.service.js';
 import { estimateRatesOf } from '../products/estimate-rate.js';
@@ -10,12 +11,21 @@ export async function get(req: Request, res: Response) {
   res.json(s);
 }
 export async function update(req: Request, res: Response) {
-  const { supplierBlockThresholdMinor, ...rest } = req.body as { supplierBlockThresholdMinor?: number | null };
-  const update: Record<string, unknown> = { $set: { ...rest, ...(typeof supplierBlockThresholdMinor === 'number' && { supplierBlockThresholdMinor }) } };
-  if (supplierBlockThresholdMinor === null) update.$unset = { supplierBlockThresholdMinor: 1 }; // null = retirer le seuil global
+  const { supplierBlockThresholdMinor, documentBankAccountId, ...rest } = req.body as { supplierBlockThresholdMinor?: number | null; documentBankAccountId?: string | null };
+  if (documentBankAccountId && !(await TreasuryAccount.exists({ _id: documentBankAccountId, companyId: req.auth!.companyId, type: 'bank', isActive: true }))) throw AppError.badRequest('Compte bancaire introuvable ou inactif');
+  const update: Record<string, unknown> = { $set: { ...rest, ...(typeof supplierBlockThresholdMinor === 'number' && { supplierBlockThresholdMinor }), ...(documentBankAccountId && { documentBankAccountId }) } };
+  // null = retirer le réglage
+  const unset = { ...(supplierBlockThresholdMinor === null && { supplierBlockThresholdMinor: 1 }), ...(documentBankAccountId === null && { documentBankAccountId: 1 }) };
+  if (Object.keys(unset).length) update.$unset = unset;
   const s = await Setting.findOneAndUpdate({ companyId: req.auth!.companyId }, update, { returnDocument: 'after', upsert: true, runValidators: true }).lean();
   await audit(req, { action: 'update', resource: 'settings', resourceId: s._id, meta: { fields: Object.keys(req.body) } });
   res.json(s);
+}
+
+/** Comptes bancaires proposés pour le pied de page : coordonnées uniquement, jamais de solde. */
+export async function bankAccounts(req: Request, res: Response) {
+  const list = await TreasuryAccount.find({ companyId: req.auth!.companyId, type: 'bank', isActive: true }).select('name bankName rib iban bic').sort({ code: 1 }).lean();
+  res.json(list.map((a) => ({ id: a._id.toString(), name: a.name, bankName: a.bankName ?? null, rib: a.rib ?? null, iban: a.iban ?? null, bic: a.bic ?? null })));
 }
 
 export async function reference(req: Request, res: Response) {

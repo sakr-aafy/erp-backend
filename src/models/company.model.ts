@@ -6,6 +6,10 @@ const companySchema = new Schema(
     taxId: { type: String, trim: true },
     address: { type: String, trim: true },
     phone: { type: String, trim: true },
+    /** Second numéro (facultatif), imprimé sur les devis et factures. */
+    phone2: { type: String, trim: true },
+    /** Logo Machimex imprimé sur les devis et factures ; absent : seulement pour une société nommée Machimex. */
+    printLogo: { type: Boolean },
     email: { type: String, trim: true, lowercase: true },
     isActive: { type: Boolean, default: true },
   },

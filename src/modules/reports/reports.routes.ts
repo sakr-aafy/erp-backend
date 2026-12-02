@@ -18,6 +18,7 @@ const date = z.coerce.date();
 const filterShape = {
   from: date.optional(), to: date.optional(), asOf: date.optional(), groupBy: z.enum(GROUP_BY).default('month'),
   customerId: objectId.optional(), supplierId: objectId.optional(), productId: objectId.optional(), categoryId: objectId.optional(), warehouseId: objectId.optional(), accountId: objectId.optional(), userId: objectId.optional(),
+  importFileId: objectId.optional(), purchaseType: z.enum(['local', 'import']).optional(),
   status: z.string().trim().max(40).optional(), currency: z.string().trim().regex(/^[A-Za-z]{3,4}$/).optional(), reason: z.string().trim().max(40).optional(),
 };
 const ordered = (v: { from?: Date | undefined; to?: Date | undefined }) => !v.from || !v.to || v.from <= v.to;

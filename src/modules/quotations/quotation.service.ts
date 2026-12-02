@@ -334,7 +334,8 @@ export async function getVersion(companyId: Id, id: string, version: number) {
 export async function pdf(companyId: Id, id: string, version?: number) {
   const q = await getOwn(companyId, id); const n = version ?? q.version ?? 1;
   const record = await QuotationVersion.findOne({ companyId, quotationId: q._id, version: n }).lean();
-  const filename = `${q.number}-v${n}.pdf`;
+  // Version courante : le numéro du devis ; version demandée explicitement : numéro et version
+  const filename = version === undefined ? `${q.number}.pdf` : `${q.number}-v${n}.pdf`;
   if (record) return { body: await versions.versionPdf(companyId, record), filename, quote: q, version: n };
   if (n !== (q.version ?? 1)) throw AppError.notFound('Version introuvable');
   return { body: await pdfOf(companyId, 'quotation', toDto(q)), filename, quote: q, version: n };

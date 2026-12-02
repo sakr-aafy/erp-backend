@@ -13,6 +13,8 @@ const schema = z.object({
   RATE_LIMIT_PER_MIN: z.coerce.number().int().min(10).max(1_000_000).default(300),
   /** Tentatives de connexion / réinitialisation par IP et par fenêtre de 15 minutes (défaut strict : 20). */
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(3).max(100_000).default(20),
+  /** Renouvellements de session (un par chargement de page) par IP et par fenêtre de 15 minutes. */
+  REFRESH_RATE_LIMIT_MAX: z.coerce.number().int().min(10).max(100_000).default(200),
   CORS_ORIGIN: z.string().default('http://localhost:4200'),
   COOKIE_SECURE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   BCRYPT_ROUNDS: z.coerce.number().min(4).max(15).default(12),

@@ -11,7 +11,7 @@ const limiter = rateLimit({ windowMs: 15 * 60_000, limit: env.NODE_ENV === 'test
   message: { error: { code: 'RATE_LIMIT', message: 'Trop de tentatives, réessayez plus tard' } } });
 
 // Le refresh est appelé à chaque chargement de page : limite plus large que les endpoints de saisie d'identifiants
-const refreshLimiter = rateLimit({ windowMs: 15 * 60_000, limit: env.NODE_ENV === 'test' ? 10_000 : 200, standardHeaders: true, legacyHeaders: false,
+const refreshLimiter = rateLimit({ windowMs: 15 * 60_000, limit: env.NODE_ENV === 'test' ? 10_000 : env.REFRESH_RATE_LIMIT_MAX, standardHeaders: true, legacyHeaders: false,
   message: { error: { code: 'RATE_LIMIT', message: 'Trop de requêtes, réessayez plus tard' } } });
 
 export const authRoutes = Router();

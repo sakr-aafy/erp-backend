@@ -248,7 +248,7 @@ describe('encaissements et suivi des règlements', () => {
   });
   it('annulation d’un encaissement : tout est restauré, trace conservée', async () => {
     const v = await validated(A); const bal = await balance(A);
-    const p = (await A.j.post(`/invoices/${v.id}/payments`, { amountMinor: 119_000, method: 'check' })).body.payment;
+    const p = (await A.j.post(`/invoices/${v.id}/payments`, { amountMinor: 119_000, method: 'check', cheque: { number: 'CH-119', dueDate: new Date().toISOString().slice(0, 10) } })).body.payment;
     expect((await A.j.post(`/invoices/payments/${p.id}/cancel`, { reason: 'x' })).status).toBe(422);
     expect((await A.j.post(`/invoices/payments/${p.id}/cancel`, { reason: 'Chèque impayé' })).body.status).toBe('cancelled');
     expect((await A.j.get(`/invoices/${v.id}`)).body).toMatchObject({ paidMinor: 0, paymentStatus: 'unpaid', balanceDueMinor: 119_000 }); expect(await balance(A)).toBe(bal);

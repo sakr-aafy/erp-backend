@@ -193,7 +193,7 @@ describe('adresses de livraison multiples — clients', () => {
     const kept = await A.j.put(`/quotations/${q.id}`, quoteBody(ctx, [line(A.products.a19, 2)]));
     expect(kept.body.deliveryAddress.label).toBe('Dépôt Tunis');
     const qText = await pdfOf(`/quotations/${q.id}/pdf`);
-    expect(qText).toContain('LIVRAISON'); expect(qText).toContain('Ariana'); expect(qText).toContain('+216 98 123 456');
+    expect(qText).toContain('Livraison'); expect(qText).toContain('Ariana'); expect(qText).toContain('+216 98 123 456');
     await acceptQuote(A.j, q.id); const pro = (await A.j.post(`/quotations/${q.id}/convert-proforma`)).body;
     expect((await A.j.get(`/proformas/${pro.proformaId}`)).body.deliveryAddress.label).toBe('Dépôt Tunis');
     // la proforma se livre puis le BL se facture : l'adresse suit la chaîne
@@ -320,7 +320,7 @@ describe('conditions de paiement libres', () => {
     const ctx = { ...A, customerId: c };
     const q = (await A.j.post('/quotations', quoteBody(ctx, [line(A.products.a19)]))).body;
     expect(q).toMatchObject({ paymentTerms: TERMS, paymentTermsCustom: true });
-    expect(await pdfOf(`/quotations/${q.id}/pdf`)).toContain('Conditions de paiement : 40 %');
+    expect(await pdfOf(`/quotations/${q.id}/pdf`)).toContain('Conditions de paiement : \n40 %');
     const own = (await A.j.post('/quotations', quoteBody(ctx, [line(A.products.a19)], { paymentTerms: '50 % à la commande et 50 % à la livraison' }))).body;
     expect(own).toMatchObject({ paymentTerms: '50 % à la commande et 50 % à la livraison', paymentTermsCustom: true });
     expect((await A.j.post('/quotations', quoteBody(ctx, [line(A.products.a19)], { paymentTerms: '30 jours' }))).body.paymentTermsCustom).toBe(false);
@@ -346,7 +346,7 @@ describe('conditions de paiement libres', () => {
     expect(v.schedule.reduce((s: number, x: { amountMinor: number }) => s + x.amountMinor, 0)).toBe(v.totals.totalPayableMinor);
     await A.j.put(`/customers/${c}`, { paymentTerms: 'Comptant', paymentTermsCustom: false, paymentDelayDays: 0 });
     expect((await A.j.get(`/invoices/${d.id}`)).body).toMatchObject({ paymentTerms: TERMS, paymentTermsCustom: true });
-    expect(await pdfOf(`/invoices/${d.id}/pdf`)).toContain('Conditions de paiement : 40 %');
+    expect(await pdfOf(`/invoices/${d.id}/pdf`)).toContain('Conditions de paiement : \n40 %');
   });
   it('préréglage : échéance unique selon le délai, comme auparavant', async () => {
     const p = (await mkCustomer({ name: 'Trente', paymentTerms: '30 jours', paymentDelayDays: 30 })).id as string;
@@ -363,7 +363,7 @@ describe('impression des PDF', () => {
     const q = (await A.j.post('/quotations', quoteBody({ ...A, customerId: c }, [line(A.products.a19, 20)]))).body;
     const r = await request(app).get(`/api/v1/quotations/${q.id}/pdf`).set(authed(A.token)).buffer().parse(binaryParser);
     const text = pdfText(r.body as Buffer);
-    expect(text).toContain('montants en'); expect(text).not.toMatch(/\/\d{3},/); expect(text).toMatch(/2\s000,000/);
+    expect(text).toContain('Montants en DT'); expect(text).not.toMatch(/\/\d{3},/); expect(text).toMatch(/2\s000,000/);
     expect((r.body as Buffer).toString('latin1').match(/\/Type \/Page\b/g)).toHaveLength(1);
   });
 });

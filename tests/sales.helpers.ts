@@ -35,6 +35,9 @@ export const line = (productId: string, quantity = 1, extra: object = {}) => ({ 
 export const quoteBody = (ctx: Ctx, lines: object[], extra: object = {}) => ({ customerId: ctx.customerId, validUntil: plusDays(30), lines, ...extra });
 
 import { Product } from '../src/models/product.model.js';
+import { ImportFile } from '../src/models/logistics.model.js';
+/** Dossier d'importation ANTÉRIEUR à la mission Achats 2 (intégration au coût rendu) : toujours pris en charge, plus créable par l'API. */
+export async function asLegacyDossier(j: Client, id: string) { await ImportFile.updateOne({ _id: id }, { $unset: { flow: '', 'totals.basis': '' } }, { strict: false }); return (await j.get(`/imports/${id}`)).body; }
 /** Logistique : 2 magasins, 1 fournisseur local, 1 fournisseur étranger, 1 article suivi par série. */
 export async function logisticsCompany(name: string, email: string) {
   const c = await salesCompany(name, email);

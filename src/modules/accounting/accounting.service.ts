@@ -9,11 +9,13 @@ import { AppError } from '../../utils/errors.js';
 import { escapeRegex, objectId } from '../../utils/pagination.js';
 import { accountMap } from '../../services/accounting.service.js';
 import { rangeFilter } from '../sales/document.http.js';
+import { baseTtcOf, openBaseOf, openOf, settledBaseOf, share, ttcOf } from '../purchases/purchase.money.js';
+import { allocatedOf, availableOf } from '../payments/receipt.lines.js';
 
 type Id = Types.ObjectId;
 
 // ---------- Paramétrage ----------
-export const ROLE_LABELS: Record<string, string> = { customer: 'Clients', sales: 'Ventes', vat_collected: 'TVA collectée', withholding: 'Retenue à la source subie', stamp: 'Timbre fiscal', supplier: 'Fournisseurs', purchases: 'Achats', vat_deductible: 'TVA déductible', cash: 'Caisse', bank: 'Banque', expense: 'Dépenses (par défaut)', internal_transfer: 'Virements internes' };
+export const ROLE_LABELS: Record<string, string> = { customer: 'Clients', sales: 'Ventes', vat_collected: 'TVA collectée', withholding: 'Retenue à la source subie', stamp: 'Timbre fiscal', supplier: 'Fournisseurs', purchases: 'Achats', vat_deductible: 'TVA déductible', cash: 'Caisse', bank: 'Banque', expense: 'Dépenses (par défaut)', internal_transfer: 'Virements internes', supplier_advance: 'Avances aux fournisseurs', cheques_payable: 'Chèques à payer', bank_fees: 'Frais bancaires', fx_gain: 'Gains de change', fx_loss: 'Pertes de change', customer_advance: 'Avances reçues des clients', cheques_receivable: 'Chèques à encaisser', treasury_difference: 'Écarts de trésorerie' };
 export const settingsBody = z.object({ accounts: z.partialRecord(z.enum(ENTRY_ROLES), z.string().trim().max(30)).optional(), allowExpenseSelfValidation: z.boolean().optional() }).strict();
 export async function getSettings(companyId: Id) {
   const s = await AccountingSettings.findOne({ companyId }).lean();
@@ -79,12 +81,21 @@ export async function receivables(companyId: Id, asOf = new Date(), sl: Slice = 
 }
 export async function payables(companyId: Id, asOf = new Date(), sl: Slice = {}) {
   const today = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate()));
-  const invs = await PurchaseInvoice.find({ companyId, status: 'validated', paymentStatus: { $ne: 'paid' } }).select('number supplierInvoiceNumber invoiceDate dueDate supplierId supplier totals paidMinor').lean();
-  const by = new Map<string, { supplierId: string; name: string; totalMinor: number; buckets: ReturnType<typeof emptyB>; invoices: { id: string; number: string; supplierInvoiceNumber: string; invoiceDate: Date; dueDate: Date; openMinor: number; lateDays: number }[] }>();
+  const invs = await PurchaseInvoice.find({ companyId, status: 'validated', paymentStatus: { $ne: 'paid' } }).select('number supplierInvoiceNumber invoiceDate dueDate supplierId supplier totals paidMinor base settledBaseMinor currency schedule').lean();
+  const by = new Map<string, { supplierId: string; name: string; totalMinor: number; buckets: ReturnType<typeof emptyB>; invoices: { id: string; number: string; supplierInvoiceNumber: string; invoiceDate: Date; dueDate: Date; openMinor: number; currency: string | null; openCurrencyMinor: number; lateDays: number }[] }>();
   for (const i of invs) {
-    const open = (i.totals.totalTtcMinor ?? 0) - (i.paidMinor ?? 0); if (open <= 0) continue; const due = i.dueDate ?? i.invoiceDate;
+    // Montants en devise de base (taux comptable) ; le reste dû en devise d'origine est indiqué à côté
+    const open = openBaseOf(i); if (open <= 0) continue; const openCurrency = openOf(i);
+    const rows = i.schedule?.length ? [...i.schedule].sort((a, b) => +a.dueDate - +b.dueDate) : [{ dueDate: i.dueDate ?? i.invoiceDate, amountMinor: ttcOf(i) }];
+    let paid = i.paidMinor ?? 0; const due: { date: Date; open: number }[] = [];
+    for (const s of rows) { const p = Math.min(paid, s.amountMinor); paid -= p; if (s.amountMinor > p) due.push({ date: s.dueDate, open: s.amountMinor - p }); }
     const key = String(i.supplierId); const row = by.get(key) ?? { supplierId: key, name: i.supplier?.name ?? '', totalMinor: 0, buckets: emptyB(), invoices: [] };
-    row.totalMinor += open; row.buckets[bucketOf(due, today)] += open; row.invoices.push({ id: i._id.toString(), number: i.number ?? '', supplierInvoiceNumber: i.supplierInvoiceNumber, invoiceDate: i.invoiceDate, dueDate: due, openMinor: open, lateDays: Math.max(0, Math.floor((today.getTime() - due.getTime()) / DAY)) }); by.set(key, row);
+    // Ventilation par échéance, le reliquat d'arrondi sur la dernière
+    let left = open;
+    due.forEach((d, k) => { const part = k === due.length - 1 ? left : Math.min(left, share(open, d.open, openCurrency)); left -= part; row.buckets[bucketOf(d.date, today)] += part; });
+    if (!due.length) row.buckets[bucketOf(i.dueDate ?? i.invoiceDate, today)] += open;
+    const first = due[0]?.date ?? i.dueDate ?? i.invoiceDate;
+    row.totalMinor += open; row.invoices.push({ id: i._id.toString(), number: i.number ?? '', supplierInvoiceNumber: i.supplierInvoiceNumber, invoiceDate: i.invoiceDate, dueDate: first, openMinor: open, currency: i.currency ?? null, openCurrencyMinor: openCurrency, lateDays: Math.max(0, Math.floor((today.getTime() - first.getTime()) / DAY)) }); by.set(key, row);
   }
   const rows = [...by.values()].sort((a, b) => b.totalMinor - a.totalMinor); const totals = emptyB(); for (const r of rows) for (const b of BUCKETS) totals[b] += r.buckets[b];
   const bal = await Supplier.aggregate<{ s: number }>([{ $match: { companyId } }, { $group: { _id: null, s: { $sum: '$balanceMinor' } } }]);
@@ -95,11 +106,12 @@ export async function thirdPartyStatement(companyId: Id, kind: 'customer' | 'sup
   if (kind === 'customer') {
     const c = await Customer.findOne({ _id: id, companyId }).lean(); if (!c) throw AppError.notFound('Client introuvable');
     const [invoices, payments] = await Promise.all([Invoice.find({ companyId, customerId: id, status: 'validated' }).select('number type issueDate totals paidMinor creditedMinor paymentStatus').sort({ issueDate: 1 }).lean(), Payment.find({ companyId, customerId: id, status: 'active' }).sort({ paidAt: 1 }).lean()]);
-    return { name: c.name, balanceMinor: c.balanceMinor ?? 0, documents: invoices.map((i) => ({ id: i._id.toString(), number: i.number, type: i.type, date: i.issueDate, amountMinor: i.totals.totalPayableMinor ?? 0, paidMinor: i.paidMinor ?? 0, creditedMinor: i.creditedMinor ?? 0, paymentStatus: i.paymentStatus })), payments: payments.map((p) => ({ id: p._id.toString(), date: p.paidAt, amountMinor: p.amountMinor, method: p.method })) };
+    return { name: c.name, balanceMinor: c.balanceMinor ?? 0, documents: invoices.map((i) => ({ id: i._id.toString(), number: i.number, type: i.type, date: i.issueDate, amountMinor: i.totals.totalPayableMinor ?? 0, paidMinor: i.paidMinor ?? 0, creditedMinor: i.creditedMinor ?? 0, paymentStatus: i.paymentStatus })), // `amountMinor` : part affectée aux factures (compte client) ; le disponible est une avance reçue, tenue à part
+      payments: payments.map((p) => ({ id: p._id.toString(), number: p.number ?? null, date: p.paidAt, amountMinor: allocatedOf(p as never), receivedMinor: p.amountMinor, availableMinor: availableOf(p as never), method: p.method })) };
   }
   const s = await Supplier.findOne({ _id: id, companyId }).lean(); if (!s) throw AppError.notFound('Fournisseur introuvable');
-  const invoices = await PurchaseInvoice.find({ companyId, supplierId: id, status: 'validated' }).select('number supplierInvoiceNumber invoiceDate dueDate totals paidMinor paymentStatus').sort({ invoiceDate: 1 }).lean();
-  return { name: s.name, balanceMinor: s.balanceMinor ?? 0, documents: invoices.map((i) => ({ id: i._id.toString(), number: i.number, supplierInvoiceNumber: i.supplierInvoiceNumber, date: i.invoiceDate, dueDate: i.dueDate ?? null, amountMinor: i.totals.totalTtcMinor ?? 0, paidMinor: i.paidMinor ?? 0, paymentStatus: i.paymentStatus })) };
+  const invoices = await PurchaseInvoice.find({ companyId, supplierId: id, status: 'validated' }).select('number supplierInvoiceNumber invoiceDate dueDate totals paidMinor base settledBaseMinor currency exchangeRate paymentStatus').sort({ invoiceDate: 1 }).lean();
+  return { name: s.name, balanceMinor: s.balanceMinor ?? 0, documents: invoices.map((i) => ({ id: i._id.toString(), number: i.number, supplierInvoiceNumber: i.supplierInvoiceNumber, date: i.invoiceDate, dueDate: i.dueDate ?? null, amountMinor: baseTtcOf(i), paidMinor: settledBaseOf(i), currency: i.currency ?? null, exchangeRate: i.exchangeRate ?? null, currencyAmountMinor: ttcOf(i), currencyPaidMinor: i.paidMinor ?? 0, paymentStatus: i.paymentStatus })) };
 }
 
 // ---------- Contrôles de cohérence ----------
@@ -129,7 +141,8 @@ export async function consistency(companyId: Id) {
   await missing('Avoir', await Invoice.find({ companyId, type: 'credit_note', status: 'validated' }).select('number').lean(), (id) => `creditNote.validated:${id}`);
   await missing('Facture d’achat', await PurchaseInvoice.find({ companyId, status: 'validated' }).select('number').lean(), (id) => `purchaseInvoice.validated:${id}`);
   await missing('Mouvement de trésorerie', (await TreasuryMovement.find({ companyId }).select('label').lean()).map((m) => ({ _id: m._id, number: m.label })), (id) => `treasuryMovement.recorded:${id}`);
-  await missing('Encaissement sans compte', await Payment.find({ companyId, status: 'active', treasuryAccountId: null }).select('_id').lean(), (id) => `payment.recorded:${id}:entry`);
+  await missing('Encaissement sans compte', await Payment.find({ companyId, status: 'active', treasuryAccountId: null, 'cheque.number': null }).select('_id number').lean(), (id) => `payment.recorded:${id}:entry`);
+  await missing('Chèque client reçu', await Payment.find({ companyId, status: 'active', 'cheque.number': { $type: 'string' } }).select('_id number').lean(), (id) => `payment.recorded:${id}:cheque`);
   return { consistent: issues.length === 0, issues, totals: { debitMinor: d, creditMinor: c } };
 }
 void objectId;

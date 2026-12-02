@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { Expense, SupplierPayment, TreasuryAccount, TreasuryMovement } from '../../models/finance.model.js';
 import { Payment } from '../../models/sales.model.js';
+import { ALLOCATED_EXPR } from '../payments/receipt.lines.js';
 import { payables, receivables } from '../accounting/accounting.service.js';
 import { barChart, bucketExpr, fillPeriods, lineChart, oid, pct, range, sum } from './report.helpers.js';
 import type { ReportDef, Row } from './report.types.js';
@@ -29,15 +30,16 @@ export const financialReports: ReportDef[] = [
       return { rows, totals, chart: { type: 'bar', valueType: 'money', series: [{ label: 'Dettes', points: AGING.map((a) => ({ label: a.label, value: Number(totals[a.key]) })) }] }, note: `Situation au ${r.asOf.toISOString().slice(0, 10)}.` };
     } },
   { key: 'receipts', group: 'financial', title: 'Encaissements', description: 'Encaissements clients par période et par mode de règlement.',
-    perms: ['invoices:view'], filters: ['period', 'groupBy', 'customerId', 'status'], statusOptions: [{ value: 'active', label: 'Actifs' }, { value: 'cancelled', label: 'Annulés' }],
-    columns: [{ key: 'period', label: 'Période' }, { key: 'count', label: 'Encaissements', type: 'int' }, money('amountMinor', 'Montant')],
+    perms: ['invoices:view'], filters: ['period', 'groupBy', 'customerId', 'status'], statusOptions: [{ value: 'active', label: 'Actifs' }, { value: 'rejected', label: 'Rejetés' }, { value: 'cancelled', label: 'Annulés' }],
+    columns: [{ key: 'period', label: 'Période' }, { key: 'count', label: 'Encaissements', type: 'int' }, money('amountMinor', 'Montant reçu'), money('pendingMinor', 'dont chèques en attente'), money('availableMinor', 'dont non affecté')],
     async run(c) {
       const r = range({ from: c.f.from, to: c.f.to }); const m = { companyId: c.companyId, status: c.f.status ?? 'active', ...(r && { paidAt: r }), ...(c.f.customerId && { customerId: oid(c.f.customerId) }) };
       const [byP, byM] = await Promise.all([
-        Payment.aggregate<{ _id: string; count: number; amountMinor: number }>([{ $match: m }, { $group: { _id: bucketExpr(c.f.groupBy, 'paidAt'), count: { $sum: 1 }, amountMinor: { $sum: '$amountMinor' } } }]),
+        Payment.aggregate<{ _id: string; count: number; amountMinor: number; pendingMinor: number; availableMinor: number }>([{ $match: m }, { $group: { _id: bucketExpr(c.f.groupBy, 'paidAt'), count: { $sum: 1 }, amountMinor: { $sum: '$amountMinor' },
+          pendingMinor: { $sum: { $cond: [{ $and: [{ $eq: ['$status', 'active'] }, { $in: ['$cheque.status', ['received', 'deposited']] }] }, '$amountMinor', 0] } }, availableMinor: { $sum: { $cond: [{ $eq: ['$status', 'active'] }, { $subtract: ['$amountMinor', ALLOCATED_EXPR] }, 0] } } } }]),
         Payment.aggregate<{ _id: string; amountMinor: number }>([{ $match: m }, { $group: { _id: '$method', amountMinor: { $sum: '$amountMinor' } } }, { $sort: { amountMinor: -1 } }])]);
-      const rows = fillPeriods(byP.map((x) => ({ period: x._id, count: x.count, amountMinor: x.amountMinor })), c.f.groupBy, c.f, { count: 0, amountMinor: 0 });
-      return { rows, totals: { period: 'Total', count: sum(rows, 'count'), amountMinor: sum(rows, 'amountMinor') }, kpis: byM.map((x) => ({ label: METHODS[x._id] ?? x._id, value: x.amountMinor, type: 'money' as const })),
+      const rows = fillPeriods(byP.map((x) => ({ period: x._id, count: x.count, amountMinor: x.amountMinor, pendingMinor: x.pendingMinor, availableMinor: x.availableMinor })), c.f.groupBy, c.f, { count: 0, amountMinor: 0, pendingMinor: 0, availableMinor: 0 });
+      return { rows, totals: { period: 'Total', count: sum(rows, 'count'), amountMinor: sum(rows, 'amountMinor'), pendingMinor: sum(rows, 'pendingMinor'), availableMinor: sum(rows, 'availableMinor') }, kpis: byM.map((x) => ({ label: METHODS[x._id] ?? x._id, value: x.amountMinor, type: 'money' as const })),
         chart: { type: 'bar', valueType: 'money', series: [{ label: 'Encaissements', points: rows.map((x) => ({ label: String(x['period']), value: Number(x['amountMinor']) })) }] } };
     } },
   { key: 'disbursements', group: 'financial', title: 'Décaissements', description: 'Règlements fournisseurs et dépenses validées par période.',
@@ -46,7 +48,9 @@ export const financialReports: ReportDef[] = [
     async run(c) {
       const r = range({ from: c.f.from, to: c.f.to });
       const [sp, ex] = await Promise.all([
-        SupplierPayment.aggregate<{ _id: string; v: number }>([{ $match: { companyId: c.companyId, status: 'active', ...(r && { paidAt: r }), ...(c.f.supplierId && { supplierId: oid(c.f.supplierId) }) } }, { $group: { _id: bucketExpr(c.f.groupBy, 'paidAt'), v: { $sum: '$amountMinor' } } }]),
+        // Débits réels : un chèque ne compte qu'à son encaissement ; frais bancaires compris
+        SupplierPayment.aggregate<{ _id: string; v: number }>([{ $match: { companyId: c.companyId, status: 'active', $or: [{ 'cheque.number': null }, { 'cheque.status': 'cashed' }], ...(c.f.supplierId && { supplierId: oid(c.f.supplierId) }) } },
+          { $addFields: { outAt: { $ifNull: ['$cheque.cashedAt', '$paidAt'] }, outMinor: { $add: [{ $ifNull: ['$cheque.cashedAmountMinor', '$amountMinor'] }, { $ifNull: ['$bankFeesMinor', 0] }] } } }, ...(r ? [{ $match: { outAt: r } }] : []), { $group: { _id: bucketExpr(c.f.groupBy, 'outAt'), v: { $sum: '$outMinor' } } }]),
         c.f.supplierId ? Promise.resolve([] as { _id: string; v: number }[]) : Expense.aggregate<{ _id: string; v: number }>([{ $match: { companyId: c.companyId, status: 'validated', ...(r && { date: r }) } }, { $group: { _id: bucketExpr(c.f.groupBy, 'date'), v: { $sum: '$amountMinor' } } }])]);
       const by = new Map<string, Row>(); const get = (p: string) => by.get(p) ?? (by.set(p, { period: p, supplierMinor: 0, expensesMinor: 0, totalMinor: 0 }), by.get(p)!);
       for (const x of sp) { const e = get(x._id); e['supplierMinor'] = x.v; e['totalMinor'] = Number(e['totalMinor']) + x.v; }
