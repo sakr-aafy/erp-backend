@@ -14,7 +14,7 @@ import { startOfDay } from '../../services/fiscal.service.js';
 import { allocateProportional } from '../../services/calculation.service.js';
 import { once, type Idem } from '../../services/idempotency.js';
 import { rangeFilter } from '../sales/document.http.js';
-import { buildPurchaseLines, loadSupplier, purchaseLineBody, supplierCurrency } from './purchase.builder.js';
+import { buildPurchaseLines, documentCurrency, loadSupplier, purchaseLineBody } from './purchase.builder.js';
 import { carriedOver } from '../products/units.js';
 import { baseTtcOf, currencies, openBaseOf, openOf, rateFor, settledBaseOf, toBase } from './purchase.money.js';
 import { EPS, Ledger, round3 } from './purchase.links.js';
@@ -22,7 +22,9 @@ import { classificationBody, classificationDto, classify, importWarnings, refKey
 
 type Id = Types.ObjectId; type Lean = PurchaseInvoiceDoc & { _id: Id; createdAt?: Date };
 export const invoiceBody = z.object({ supplierId: objectId, purchaseOrderId: objectId.optional(), supplierInvoiceNumber: z.string().trim().min(1).max(60), invoiceDate: z.coerce.date().optional(), dueDate: z.coerce.date().optional(),
-  /** Devise d'origine (par défaut celle du fournisseur) et taux COMPTABLE retenu pour la facture. */
+  /** Absentes : conditions de la commande source, sinon de la fiche fournisseur (copie propre à la facture). */
+  paymentTerms: z.string().trim().max(500).optional(),
+  /** Devise : facultative (fiche fournisseur ou documents sources ; une autre valeur est refusée). Taux COMPTABLE de la facture. */
   currency: z.string().trim().length(3).toUpperCase().optional(), exchangeRate: z.number().gt(0).max(1e6).optional(),
   schedule: z.array(z.object({ dueDate: z.coerce.date(), percent: z.number().gt(0).max(100) }).strict()).max(24).refine((s) => !s.length || Math.abs(s.reduce((a, b) => a + b.percent, 0) - 100) < 0.001, 'Le total des échéances doit faire 100 %').optional(),
   lines: z.array(purchaseLineBody).min(1).max(300), notes: z.string().trim().max(2000).optional(), ...classificationBody }).strict();
@@ -41,7 +43,7 @@ export const toDto = (i: Lean) => {
   const tracked = i.flow === 2 && !i.receivingClosed;
   return {
     id: i._id.toString(), number: i.number ?? null, supplierInvoiceNumber: i.supplierInvoiceNumber, status: i.status, supplierId: i.supplierId.toString(), supplier: i.supplier, purchaseOrderId: sid(i.purchaseOrderId),
-    invoiceDate: i.invoiceDate, dueDate: i.dueDate ?? null, totals: i.totals, notes: i.notes ?? null, variances: i.variances ?? [], editable: i.status === 'draft',
+    invoiceDate: i.invoiceDate, dueDate: i.dueDate ?? null, paymentTerms: i.paymentTerms ?? null, totals: i.totals, notes: i.notes ?? null, variances: i.variances ?? [], editable: i.status === 'draft',
     currency: i.currency ?? null, exchangeRate: i.exchangeRate ?? null, ...classificationDto(i), base: i.status === 'validated' ? { totalHtMinor: i.base?.totalHtMinor ?? i.totals.totalHtMinor, totalVatMinor: i.base?.totalVatMinor ?? i.totals.totalVatMinor, totalTtcMinor: baseTtcOf(i) } : null,
     lines: i.lines.map((l) => ({ id: (l as unknown as { _id: Id })._id.toString(), orderLineId: sid(l.orderLineId), productId: sid(l.productId), reference: l.reference ?? null, designation: l.designation, unit: l.unit ?? null, quantity: l.quantity, unitPriceMinor: l.unitPriceMinor, discountPct: l.discountPct ?? 0, vat: l.vat, netHtMinor: l.netHtMinor, baseNetMinor: l.baseNetMinor ?? null,
       stockable: l.stockable ?? null, importedMinor: l.importedMinor ?? 0, importedVatMinor: l.importedVatMinor ?? 0, receivedQty: l.receivedQty ?? 0, remainingToReceiveQty: l.stockable && tracked ? Math.max(0, round3(l.quantity - (l.receivedQty ?? 0))) : 0,
@@ -75,16 +77,23 @@ async function build(companyId: Id, b: Body, session: ClientSession, current?: L
   const sup = await loadSupplier(companyId, b.supplierId, session); const date = startOfDay(b.invoiceDate ?? current?.invoiceDate ?? new Date());
   const c = await currencies(companyId, session);
   const kept = current && String(current.supplierId) === String(sup._id) ? current.currency : null;
-  const currency = b.currency || kept || supplierCurrency(sup, c.base); c.assert(currency);
+  const po = b.purchaseOrderId ? await PurchaseOrder.findOne({ _id: b.purchaseOrderId, companyId }).session(session).lean() : null;
+  if (b.purchaseOrderId && (!po || String(po.supplierId) !== String(sup._id))) throw AppError.badRequest('Commande introuvable pour ce fournisseur');
+  // Devise imposée par le document modifié, la commande ou les réceptions facturées ; sinon celle de la fiche
+  const sourceIds = [...new Set(b.lines.flatMap((l) => (l.receipts ?? []).map((r) => r.receiptId)))];
+  const sources = sourceIds.length ? await GoodsReceipt.find({ companyId, _id: { $in: sourceIds } }).select('currency').session(session).lean() : [];
+  const used = [...new Set([...(po ? [po.currency ?? c.base] : []), ...sources.map((r) => r.currency ?? c.base)])];
+  if (used.length > 1) throw new AppError(409, `Devises différentes (${used.join(', ')}) : facturez-les séparément`, 'CURRENCY_MISMATCH');
+  const currency = documentCurrency(sup, b.currency, current && String(current.supplierId) === String(sup._id) ? kept ?? c.base : used[0]); c.assert(currency);
+  if (used[0] && used[0] !== currency) throw new AppError(409, `Les documents sources sont en ${used[0]} : la facture est en ${currency}`, 'CURRENCY_MISMATCH');
   const typed = b.exchangeRate ?? (current && current.currency === currency ? current.exchangeRate ?? undefined : undefined);
   const exchangeRate = currency === c.base ? rateFor(c, currency, b.exchangeRate, '') : typed === undefined ? undefined : rateFor(c, currency, typed, 'de la facture');
   let exempt: ((l: Body['lines'][number]) => boolean) | undefined;
   let order: { importDossierId?: Id | null; purchaseType?: string | null } | undefined;
   if (b.purchaseOrderId) {
-    const po = await PurchaseOrder.findOne({ _id: b.purchaseOrderId, companyId }).session(session).lean(); order = po ?? undefined;
-    if (!po || String(po.supplierId) !== String(sup._id)) throw AppError.badRequest('Commande introuvable pour ce fournisseur');
-    if (b.lines.some((l) => l.orderLineId && !po.lines.some((x) => String((x as { _id: Id })._id) === l.orderLineId))) throw AppError.badRequest('Ligne de commande inconnue');
-    exempt = (l) => { const ol = po.lines.find((x) => String((x as { _id: Id })._id) === l.orderLineId); return !!ol && carriedOver(l.quantity, ol.quantity, ol.receivedQty, (ol.receivedQty ?? 0) - (ol.invoicedQty ?? 0), ol.quantity - (ol.invoicedQty ?? 0)); };
+    order = po!;
+    if (b.lines.some((l) => l.orderLineId && !po!.lines.some((x) => String((x as { _id: Id })._id) === l.orderLineId))) throw AppError.badRequest('Ligne de commande inconnue');
+    exempt = (l) => { const ol = po!.lines.find((x) => String((x as { _id: Id })._id) === l.orderLineId); return !!ol && carriedOver(l.quantity, ol.quantity, ol.receivedQty, (ol.receivedQty ?? 0) - (ol.invoicedQty ?? 0), ol.quantity - (ol.invoicedQty ?? 0)); };
   } else if (b.lines.some((l) => l.orderLineId)) throw AppError.badRequest('Indiquez la commande des lignes rattachées');
   const built = await buildPurchaseLines(companyId, b.lines, date, session, { currency, baseCurrency: c.base, exempt: (l) => !!l.receipts?.length || !!exempt?.(l) });
   await assertSources(companyId, sup._id, built.lines, session);
@@ -96,7 +105,8 @@ async function build(companyId: Id, b: Body, session: ClientSession, current?: L
   const receiptIds = [...new Set(b.lines.flatMap((l) => (l.receipts ?? []).map((r) => r.receiptId)))];
   const receipts = receiptIds.length ? await GoodsReceipt.find({ companyId, _id: { $in: receiptIds } }).select('importDossierId purchaseType').session(session).lean() : [];
   const kind = await classify(companyId, sup, b, [order, ...receipts], session, kept === null && current ? undefined : current);
-  return { kind, sup, date, currency, exchangeRate, supplierRefKey, schedule: schedule.map((s, k) => ({ dueDate: s.dueDate, amountMinor: amounts[k]! })), ...built };
+  const paymentTerms = b.paymentTerms ?? (current && String(current.supplierId) === String(sup._id) ? current.paymentTerms : po?.paymentTerms ?? sup.paymentTerms) ?? undefined;
+  return { paymentTerms, kind, sup, date, currency, exchangeRate, supplierRefKey, schedule: schedule.map((s, k) => ({ dueDate: s.dueDate, amountMinor: amounts[k]! })), ...built };
 }
 /** Contrôles des réceptions annoncées par un brouillon ; la disponibilité est re-contrôlée à l'enregistrement définitif. */
 async function assertSources(companyId: Id, supplierId: Id, lines: { productId?: Id | undefined; designation: string; quantity: number; stockable: boolean; receipts?: { receiptId: string; receiptLineId: string; quantity: number }[] | undefined }[], session: ClientSession) {
@@ -114,7 +124,7 @@ async function assertSources(companyId: Id, supplierId: Id, lines: { productId?:
     }
   }
 }
-const fields = (b: Body, x: Awaited<ReturnType<typeof build>>) => ({ supplierId: x.sup._id, supplier: { name: x.sup.name, taxId: x.sup.taxId }, supplierInvoiceNumber: b.supplierInvoiceNumber, supplierRefKey: x.supplierRefKey, purchaseOrderId: b.purchaseOrderId ?? null, invoiceDate: x.date, dueDate: b.dueDate ?? null,
+const fields = (b: Body, x: Awaited<ReturnType<typeof build>>) => ({ supplierId: x.sup._id, supplier: { name: x.sup.name, taxId: x.sup.taxId }, supplierInvoiceNumber: b.supplierInvoiceNumber, supplierRefKey: x.supplierRefKey, purchaseOrderId: b.purchaseOrderId ?? null, invoiceDate: x.date, dueDate: b.dueDate ?? null, paymentTerms: x.paymentTerms,
   currency: x.currency, exchangeRate: x.exchangeRate ?? null, schedule: x.schedule, lines: x.lines, totals: x.totals, notes: b.notes, purchaseType: x.kind.purchaseType, importDossierId: x.kind.importDossierId ?? null });
 
 export async function create(companyId: Id, userId: Id, b: Body, idem?: Idem) {
@@ -227,7 +237,10 @@ export async function draftFromReceipts(companyId: Id, b: z.infer<typeof fromRec
     const g = groups.get(key) ?? { productId: p.productId, designation: p.designation, quantity: 0, unitPriceMinor: p.unitPriceMinor, discountPct: p.discountPct, vatCode: p.vatCode, ...(single && p.orderLineId && { orderLineId: p.orderLineId }), receipts: [] };
     g.quantity = round3(g.quantity + p.quantity); g.receipts.push({ receiptId: p.receiptId, receiptLineId: p.receiptLineId, quantity: p.quantity }); groups.set(key, g);
   }
-  return { supplierId: picked[0]!.supplierId, ...(single && { purchaseOrderId: single }), currency: used[0]!, lines: [...groups.values()] };
+  // Conditions de paiement affichées dès la saisie : celles de la commande unique, sinon celles de la fiche (même ordre qu'à l'enregistrement)
+  const po = single ? await PurchaseOrder.findOne({ _id: single, companyId }, { paymentTerms: 1 }).lean() : null;
+  const paymentTerms = po?.paymentTerms ?? (await Supplier.findOne({ _id: picked[0]!.supplierId, companyId }, { paymentTerms: 1 }).lean())?.paymentTerms;
+  return { supplierId: picked[0]!.supplierId, ...(single && { purchaseOrderId: single }), currency: used[0]!, ...(paymentTerms && { paymentTerms }), lines: [...groups.values()] };
 }
 
 /** Pré-remplissage depuis une commande : quantités commandées non encore facturées, avec les réceptions disponibles. */
@@ -241,7 +254,7 @@ export async function draftFromOrder(companyId: Id, orderId: string) {
     const receipts = received.filter((r) => r.orderLineId === lid).flatMap((r) => { const q = Math.min(left, r.availableQty); if (q <= EPS) return []; left = round3(left - q); return [{ receiptId: r.receiptId, receiptLineId: r.receiptLineId, quantity: q }]; });
     return [{ orderLineId: lid, ...(l.productId && { productId: l.productId.toString() }), designation: l.designation, quantity, unitPriceMinor: l.unitPriceMinor, discountPct: l.discountPct ?? 0, vatCode: l.vat?.code, ...(receipts.length && { receipts }) }];
   });
-  return { supplierId: po.supplierId.toString(), purchaseOrderId: orderId, ...(po.currency && { currency: po.currency }), lines };
+  return { supplierId: po.supplierId.toString(), purchaseOrderId: orderId, ...(po.currency && { currency: po.currency }), ...(po.paymentTerms && { paymentTerms: po.paymentTerms }), lines };
 }
 /** Avances et paiements d'une facture (affectations et imputations actives). */
 export async function paymentsOf(companyId: Id, invoiceId: Id) {

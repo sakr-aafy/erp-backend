@@ -44,7 +44,7 @@ export async function logisticsCompany(name: string, email: string) {
   await c.j.put('/settings', { baseCurrency: 'TND', currencies: [{ code: 'TND', name: 'Dinar', symbol: 'DT', decimals: 3 }, { code: 'EUR', name: 'Euro', symbol: '€', decimals: 2 }] });
   const w1 = (await c.j.post('/warehouses', { code: 'WH1', name: 'Magasin principal' })).body.id as string;
   const w2 = (await c.j.post('/warehouses', { code: 'WH2', name: 'Dépôt secondaire' })).body.id as string;
-  const supplierId = (await c.j.post('/suppliers', { name: 'Fournisseur Local', taxId: 'FL-1' })).body.id as string;
+  const supplierId = (await c.j.post('/suppliers', { currency: 'TND', name: 'Fournisseur Local', taxId: 'FL-1' })).body.id as string;
   const foreignSupplierId = (await c.j.post('/suppliers', { name: 'Foreign GmbH', taxId: 'DE-1', isForeign: true, currency: 'EUR' })).body.id as string;
   const serialProduct = (await c.j.post('/products', { reference: 'MACH-S', name: 'Machine série', unitId: c.unitId, vatRateCode: 'T19', purchasePriceMinor: 50_000, salePriceMinor: 90_000, hasSerial: true })).body.id as string;
   return { ...c, w1, w2, supplierId, foreignSupplierId, serialProduct };

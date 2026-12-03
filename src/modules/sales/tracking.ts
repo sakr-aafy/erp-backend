@@ -6,11 +6,15 @@ import { componentsOf, q3, type CycleLine } from './billing.js';
  */
 export type ProgressState = 'none' | 'partial' | 'full';
 export function progressOf(lines: CycleLine[], done: (l: CycleLine) => number): { state: ProgressState; pct: number } {
-  const ratio = (l: CycleLine) => Math.max(0, Math.min(1, done(l) / l.quantity));
-  const total = lines.reduce((s, l) => s + componentsOf(l).after, 0);
-  const full = lines.length > 0 && lines.every((l) => q3(done(l)) >= l.quantity - 1e-9);
-  const some = lines.some((l) => done(l) > 1e-9);
-  const raw = !lines.length ? 0 : total > 0 ? lines.reduce((s, l) => s + componentsOf(l).after * ratio(l), 0) / total : lines.reduce((s, l) => s + ratio(l), 0) / lines.length;
+  return weightedProgress(lines.map((l) => ({ quantity: l.quantity, done: done(l), weight: componentsOf(l).after })));
+}
+/** Avancement pondéré, commun aux ventes et aux achats. */
+export function weightedProgress(lines: { quantity: number; done: number; weight: number }[]): { state: ProgressState; pct: number } {
+  const ratio = (l: { quantity: number; done: number }) => Math.max(0, Math.min(1, l.done / l.quantity));
+  const total = lines.reduce((s, l) => s + l.weight, 0);
+  const full = lines.length > 0 && lines.every((l) => q3(l.done) >= l.quantity - 1e-9);
+  const some = lines.some((l) => l.done > 1e-9);
+  const raw = !lines.length ? 0 : total > 0 ? lines.reduce((s, l) => s + l.weight * ratio(l), 0) / total : lines.reduce((s, l) => s + ratio(l), 0) / lines.length;
   // 0 % et 100 % ne s'affichent que lorsqu'ils sont exacts
   const pct = full ? 100 : !some ? 0 : Math.min(99, Math.max(1, Math.round(raw * 100)));
   return { state: full ? 'full' : some ? 'partial' : 'none', pct };

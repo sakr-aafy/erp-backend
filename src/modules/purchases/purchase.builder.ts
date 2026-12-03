@@ -31,6 +31,17 @@ export async function loadSupplier(companyId: Id, id: string | Id, session?: Cli
 /** Devise par défaut d'un document : celle de la fiche pour un fournisseur étranger, sinon la devise de base. */
 export const supplierCurrency = (s: { isForeign?: boolean | null | undefined; currency?: string | null | undefined }, base: string) => (s.currency && (s.isForeign || s.currency !== base) ? s.currency : base);
 
+/**
+ * Devise d'une commande ou d'une facture d'achat : celle des documents déjà enregistrés (document modifié, commande ou réceptions
+ * sources), sinon la devise de paiement de la fiche fournisseur. Elle ne se saisit pas ; sans devise connue, rien n'est supposé.
+ */
+export function documentCurrency(supplier: { name: string; currency?: string | null | undefined }, asked: string | undefined, imposed?: string | null) {
+  const currency = imposed || supplier.currency;
+  if (!currency) throw new AppError(422, `Définissez la devise de paiement dans la fiche du fournisseur « ${supplier.name} »`, 'SUPPLIER_CURRENCY_MISSING');
+  if (asked && asked !== currency) throw new AppError(409, imposed ? `Ce document suit la devise ${currency} de ses documents d’origine : elle ne se modifie pas` : `La devise vient de la fiche fournisseur (${currency}) : elle ne se modifie pas ici`, 'CURRENCY_MISMATCH');
+  return currency;
+}
+
 /** Lignes d'achat : prix d'achat et TVA de l'article par défaut (TVA résolue par les règles fiscales validées), totaux via le service de calcul unique. */
 export async function buildPurchaseLines(companyId: Id, lines: PurchaseLineInput[], date: Date, session?: ClientSession, opts: { checkStatus?: boolean; exempt?: (l: PurchaseLineInput) => boolean; currency?: string; baseCurrency?: string } = {}) {
   const ids = [...new Set(lines.map((l) => l.productId).filter(Boolean) as string[])];

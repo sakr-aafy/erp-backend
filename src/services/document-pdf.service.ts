@@ -30,6 +30,8 @@ export interface PdfDoc {
   version?: number | undefined;
   /** Document antérieur : remise globale en % appliquée au total, nommée comme telle au récapitulatif. */
   legacyDiscountPct?: number | null | undefined;
+  /** Titre de l'encadré d'adresse (« LIVRAISON » par défaut ; « ADRESSE DE RÉCEPTION » pour les achats). */
+  deliveryHeading?: string;
   deliveryAddress?: { label?: string | null | undefined; street?: string | null | undefined; city?: string | null | undefined; postalCode?: string | null | undefined; country?: string | null | undefined;
     contactName?: string | null | undefined; contactPhone?: string | null | undefined; instructions?: string | null | undefined } | null | undefined;
 }
@@ -38,8 +40,12 @@ const REGIME: Record<string, string> = { zero: 'TVA 0 %', exempt: 'Exonéré', s
 
 export async function renderDocumentPdf(companyId: Types.ObjectId, d: PdfDoc): Promise<Buffer> {
   const [company, settings] = await Promise.all([Company.findById(companyId).lean(), Setting.findOne({ companyId }).lean()]);
-  const dec = settings?.currencies.find((c) => c.code === settings.baseCurrency)?.decimals ?? 3;
-  const cur = settings?.currencies.find((c) => c.code === settings.baseCurrency)?.symbol ?? settings?.baseCurrency ?? '';
+  // Devise du document lorsqu'il la porte (achats en devise, devis), sinon devise de base
+  const own = settings?.currencies.find((c) => c.code === (d.currency?.code ?? settings.baseCurrency));
+  const base = settings?.currencies.find((c) => c.code === settings.baseCurrency);
+  const document = d.layout === 'commercial' ? base : own;
+  const dec = document?.decimals ?? (d.layout !== 'commercial' && d.currency?.code && d.currency.code !== settings?.baseCurrency ? 2 : 3);
+  const cur = document?.symbol ?? (d.layout !== 'commercial' ? d.currency?.code : undefined) ?? settings?.baseCurrency ?? '';
   // La police standard du PDF ignore l'espace fine insécable (U+202F) du format français : espace insécable classique
   const m = (v: number | null | undefined) => ((v ?? 0) / 10 ** dec).toLocaleString('fr-FR', { minimumFractionDigits: dec, maximumFractionDigits: dec }).replace(/\u202f/g, '\u00a0');
   const dt = (x: Date) => new Date(x).toLocaleDateString('fr-FR', { timeZone: 'UTC' });
@@ -75,7 +81,7 @@ export async function renderDocumentPdf(companyId: Types.ObjectId, d: PdfDoc): P
   let boxBottom = Math.max(doc.y + 6, cy + 62);
   const s = d.deliveryAddress;
   if (s) { // adresse de livraison à gauche du bloc client
-    doc.font('Helvetica').fontSize(8).fillColor('#666').text('LIVRAISON', L + 8, cy + 6, { width: W / 2 - 24 }).fillColor('#000');
+    doc.font('Helvetica').fontSize(8).fillColor('#666').text(d.deliveryHeading ?? 'LIVRAISON', L + 8, cy + 6, { width: W / 2 - 24 }).fillColor('#000');
     if (s.label) doc.font('Helvetica-Bold').fontSize(9).text(s.label, L + 8, doc.y, { width: W / 2 - 24 });
     doc.font('Helvetica').fontSize(9).text([s.street, [s.postalCode, s.city].filter(Boolean).join(' '), s.country,
       [s.contactName, phoneDisplay(s.contactPhone, s.country)].filter(Boolean).join(' — '), s.instructions].filter(Boolean).join('\n'), L + 8, doc.y, { width: W / 2 - 24 });

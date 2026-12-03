@@ -31,7 +31,8 @@
     "db:repair-invoice-customers": "tsx src/scripts/repair-invoice-customers.ts",
     "db:migrate-purchases": "tsx src/scripts/migrate-purchases.ts",
     "db:migrate-landed": "tsx src/scripts/migrate-landed.ts",
-    "db:migrate-payments": "tsx src/scripts/migrate-payments.ts"
+    "db:migrate-payments": "tsx src/scripts/migrate-payments.ts",
+    "db:migrate-supplier-currency": "tsx src/scripts/migrate-supplier-currency.ts"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

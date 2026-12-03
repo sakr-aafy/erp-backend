@@ -19,7 +19,7 @@ afterAll(async () => { await teardownDb(); });
 
 const col = (name: string) => mongoose.connection.db!.collection(name);
 let seq = 0;
-const mk = async (extra: object = {}, c: LCtx = A) => { const r = await c.j.post('/suppliers', { name: `Fournisseur ${++seq}`, taxId: `SF-${seq}`, ...extra }); expect(r.status, JSON.stringify(r.body)).toBe(201); return r.body; };
+const mk = async (extra: object = {}, c: LCtx = A) => { const r = await c.j.post('/suppliers', { currency: 'TND', name: `Fournisseur ${++seq}`, taxId: `SF-${seq}`, ...extra }); expect(r.status, JSON.stringify(r.body)).toBe(201); return r.body; };
 const cats = async (c: LCtx = A) => (await c.j.get('/supplier-categories')).body as { items: { id: string; name: string; isActive: boolean; supplierCount: number }[]; unclassifiedCount: number };
 const binary = async (url: string, token: string) => { const r = await request(app).get(`/api/v1${url}`).set(authed(token)).buffer().parse(binaryParser); return { status: r.status, body: r.body as Buffer, headers: r.headers }; };
 const user = async (c: LCtx, email: string, permissions: string[]) => { await makeUser(c.companyId, email, permissions); const token = (await login(email)).token; return { token, j: J(token) }; };
@@ -70,7 +70,7 @@ describe('catégories de fournisseurs', () => {
     const s = await mk({ categoryId: c });
     expect((await A.j.post(`/supplier-categories/${c}/deactivate`)).body.isActive).toBe(false);
     expect((await A.j.get('/supplier-categories?active=true')).body.items.map((x: { id: string }) => x.id)).not.toContain(c);
-    expect((await A.j.post('/suppliers', { name: 'Nouveau', categoryId: c })).status).toBe(400);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Nouveau', categoryId: c })).status).toBe(400);
     const kept = await A.j.put(`/suppliers/${s.id}`, { name: 'Toujours classé', categoryId: c }); expect(kept.status).toBe(200); expect(kept.body).toMatchObject({ categoryId: c, categoryActive: false });
     expect((await A.j.post(`/supplier-categories/${c}/activate`)).body.isActive).toBe(true);
   });
@@ -89,7 +89,7 @@ describe('catégories de fournisseurs', () => {
   it('isolation multi-société et permissions', async () => {
     const mine = (await cats()).items[0]!.id; const theirs = (await cats(B)).items[0]!.id;
     expect((await B.j.put(`/supplier-categories/${mine}`, { name: 'x' })).status).toBe(404); expect((await B.j.del(`/supplier-categories/${mine}`)).status).toBe(404);
-    expect((await A.j.post('/suppliers', { name: 'Intrus', categoryId: theirs })).status).toBe(400);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Intrus', categoryId: theirs })).status).toBe(400);
     const v = await user(A, 'catview@sa.test', ['suppliers:view']);
     expect((await v.j.get('/supplier-categories')).status).toBe(200); expect((await v.j.post('/supplier-categories', { name: 'Non' })).status).toBe(403);
     expect((await v.j.put(`/supplier-categories/${mine}`, { name: 'Non' })).status).toBe(403); expect((await v.j.del(`/supplier-categories/${mine}`)).status).toBe(403);
@@ -100,10 +100,10 @@ describe('catégories de fournisseurs', () => {
 
 describe('fiche fournisseur', () => {
   it('codes FR-00001 uniques sous concurrence ; un code historique n’est jamais remplacé', async () => {
-    const created = await Promise.all(Array.from({ length: 20 }, (_, i) => A.j.post('/suppliers', { name: `Concurrent ${i}` })));
+    const created = await Promise.all(Array.from({ length: 20 }, (_, i) => A.j.post('/suppliers', { currency: 'TND', name: `Concurrent ${i}` })));
     expect(created.every((r) => r.status === 201)).toBe(true);
     const codes = created.map((r) => r.body.code as string); expect(new Set(codes).size).toBe(20); expect(codes.every((c) => /^FR-\d{5}$/.test(c))).toBe(true);
-    expect((await A.j.post('/suppliers', { name: 'Code imposé', code: 'FR-99999' })).status).toBe(422);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Code imposé', code: 'FR-99999' })).status).toBe(422);
     await Supplier.updateOne({ _id: created[0]!.body.id }, { code: 'FOU-00007' });
     expect((await A.j.put(`/suppliers/${created[0]!.body.id}`, { name: 'Historique' })).body.code).toBe('FOU-00007');
   });
@@ -113,16 +113,16 @@ describe('fiche fournisseur', () => {
     const german = await mk({ isForeign: true, currency: 'EUR', taxId: null, phone: '030 901820', address: { country: 'Allemagne' } }); expect(german.phone).toBe('+4930901820');
     const unknown = await A.j.post('/suppliers', { name: 'Pays inconnu', isForeign: true, currency: 'EUR', phone: '23108065' }); expect(unknown.body.phone).toBe('23108065');
     expect((await A.j.post('/suppliers', { name: 'Sans devise', isForeign: true })).status).toBe(400);
-    expect((await A.j.post('/suppliers', { name: 'Mauvais numéro', phone: 'abc' })).status).toBe(422);
-    expect((await A.j.post('/suppliers', { name: 'URL dangereuse', website: 'javascript:alert(1)' })).status).toBe(422);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Mauvais numéro', phone: 'abc' })).status).toBe(422);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'URL dangereuse', website: 'javascript:alert(1)' })).status).toBe(422);
     for (const q of ['23108065', '23 108 065', 'Ali']) expect((await A.j.get(`/suppliers?q=${encodeURIComponent(q)}`)).body.items.map((x: { id: string }) => x.id), q).toContain(local.id);
   });
   it('champs complets, conditions personnalisées conservées, aucun champ RC / secteur ni fiscal', async () => {
     const terms = '30 % à la commande et 70 % avant expédition';
     const s = await mk({ website: 'https://f.tn', social: { facebook: 'https://facebook.com/f' }, mapsUrl: 'https://maps.google.com/?q=1', paymentTerms: terms, paymentTermsCustom: true, paymentMethod: 'check', discountPct: 5, leadTimeDays: 12 });
     expect(s).toMatchObject({ paymentTerms: terms, paymentTermsCustom: true, paymentDelayDays: 0, paymentMethod: 'check', discountPct: 5, leadTimeDays: 12, website: 'https://f.tn', social: { facebook: 'https://facebook.com/f', linkedin: null } });
-    expect((await A.j.post('/suppliers', { name: 'Texte vide', paymentTermsCustom: true })).status).toBe(422);
-    for (const extra of [{ registryNumber: 'x' }, { sector: 'x' }, { subjectToWithholding: true }, { balanceMinor: 5 }, { status: 'blocked' }]) expect((await A.j.post('/suppliers', { name: 'Interdit', ...extra })).status, JSON.stringify(extra)).toBe(422);
+    expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Texte vide', paymentTermsCustom: true })).status).toBe(422);
+    for (const extra of [{ registryNumber: 'x' }, { sector: 'x' }, { subjectToWithholding: true }, { balanceMinor: 5 }, { status: 'blocked' }]) expect((await A.j.post('/suppliers', { currency: 'TND', name: 'Interdit', ...extra })).status, JSON.stringify(extra)).toBe(422);
     expect((await A.j.put(`/suppliers/${s.id}`, { balanceMinor: 1 })).status).toBe(422);
     const cleared = await A.j.put(`/suppliers/${s.id}`, { website: null, social: { facebook: null }, paymentMethod: null }); expect(cleared.body).toMatchObject({ website: null, paymentMethod: null, social: { facebook: null } });
   });

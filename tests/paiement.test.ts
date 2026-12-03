@@ -25,7 +25,7 @@ const role = async (sourceId: string, r: string) => (await entries(sourceId)).fi
 const post = (j: LCtx['j'], url: string, body: object, key: string) => api().post(`/api/v1${url}`).set({ Authorization: `Bearer ${(j === A.j ? A : B).token}`, 'Idempotency-Key': key }).send(body);
 
 const mkProduct = async (c: LCtx) => ok(await c.j.post('/products', { reference: `PAY-${++seq}`, name: `Article ${seq}`, unitId: c.unitId, vatRateCode: 'EXO', purchasePriceMinor: 1000, salePriceMinor: dt(100), kind: 'service' }), 201).id as string;
-const supplier = async (extra: object = {}, c: LCtx = A) => ok(await c.j.post('/suppliers', { name: `Société ${++seq}`, taxId: `PS-${seq}`, ...extra }), 201).id as string;
+const supplier = async (extra: object = {}, c: LCtx = A) => ok(await c.j.post('/suppliers', { currency: 'TND', name: `Société ${++seq}`, taxId: `PS-${seq}`, ...extra }), 201).id as string;
 const customer = async (extra: object = {}, c: LCtx = A) => ok(await c.j.post('/customers', { name: `Client ${++seq}`, taxId: `PC-${seq}`, subjectToWithholding: false, ...extra }), 201).id as string;
 const bill = async (supplierId: string, amount: number, extra: Any = {}, c: LCtx = A) => {
   const d = ok(await c.j.post('/purchase-invoices', { supplierId, supplierInvoiceNumber: `FF-${++seq}`, lines: [{ productId: c === A ? product : productB, quantity: 1, unitPriceMinor: amount, vatCode: 'EXO' }], ...extra }), 201);

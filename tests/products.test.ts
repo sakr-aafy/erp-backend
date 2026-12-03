@@ -45,7 +45,7 @@ describe('articles : règles de gestion', () => {
     const r = await mk(A.token, base());
     expect(r.status).toBe(400); expect(r.body.error.message).toMatch(/TVA/);
     await seedVat(A.companyId, [{ code: 'T1', ratePct: 7 }, { code: 'T0', regime: 'zero' }]);
-    const sup = await post(A.token, '/suppliers', { name: 'Fournisseur P', taxId: 'FP1' }); supId = sup.body.id;
+    const sup = await post(A.token, '/suppliers', { currency: 'TND', name: 'Fournisseur P', taxId: 'FP1' }); supId = sup.body.id;
   });
   it('crée un article ; référence unique (insensible à la casse), propre à la société', async () => {
     const r = await mk(A.token, { ...base(), categoryId: subId, mainSupplierId: supId, minStock: 5 });

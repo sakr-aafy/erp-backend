@@ -75,10 +75,10 @@ describe('recherche d’article (suggestions)', () => {
 describe('fournisseurs : sélecteur et fournisseur habituel', () => {
   let target = ''; let archived = ''; let other = '';
   beforeAll(async () => {
-    for (let i = 0; i < 125; i++) await A.j.post('/suppliers', { name: `Fourn ${String(i).padStart(3, '0')}`, taxId: `TAX-${i}` });
-    target = (await A.j.post('/suppliers', { name: 'Zénith Outillage', tradeName: 'ZénithPro', taxId: '7654321/Z' })).body.id;
-    archived = (await A.j.post('/suppliers', { name: 'Ancien Partenaire', taxId: 'OLD-9' })).body.id;
-    other = (await B.j.post('/suppliers', { name: 'Fournisseur de Beta', taxId: 'BETA-1' })).body.id;
+    for (let i = 0; i < 125; i++) await A.j.post('/suppliers', { currency: 'TND', name: `Fourn ${String(i).padStart(3, '0')}`, taxId: `TAX-${i}` });
+    target = (await A.j.post('/suppliers', { currency: 'TND', name: 'Zénith Outillage', tradeName: 'ZénithPro', taxId: '7654321/Z' })).body.id;
+    archived = (await A.j.post('/suppliers', { currency: 'TND', name: 'Ancien Partenaire', taxId: 'OLD-9' })).body.id;
+    other = (await B.j.post('/suppliers', { currency: 'TND', name: 'Fournisseur de Beta', taxId: 'BETA-1' })).body.id;
   });
   it('code attribué automatiquement ; liste initiale paginée sans plafond à 100', async () => {
     const t = (await A.j.get(`/suppliers/${target}`)).body; expect(t.code).toMatch(/^FR-\d{5}$/); expect(t.tradeName).toBe('ZénithPro');

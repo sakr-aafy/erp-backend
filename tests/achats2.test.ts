@@ -19,7 +19,7 @@ const ok = (r: { status: number; body: Any }, status = 200) => { expect(r.status
 const refused = (r: { status: number; body: Any }, code: string, status = 409) => { expect(r.status, JSON.stringify(r.body)).toBe(status); expect(r.body.error.code).toBe(code); return r.body; };
 const TND = (n: number) => Math.round(n * 1000);
 const product = async (extra: object = {}) => ok(await A.j.post('/products', { reference: `I${++seq}`, name: `Importé ${seq}`, unitId: A.unitId, vatRateCode: 'EXO', purchasePriceMinor: 1000, salePriceMinor: TND(30_000), ...extra }), 201).id as string;
-const supplier = async (extra: object = {}) => ok(await A.j.post('/suppliers', { name: `Partenaire ${++seq}`, taxId: `P2-${seq}`, ...extra }), 201).id as string;
+const supplier = async (extra: object = {}) => ok(await A.j.post('/suppliers', { currency: 'TND', name: `Partenaire ${++seq}`, taxId: `P2-${seq}`, ...extra }), 201).id as string;
 const german = () => supplier({ isForeign: true, currency: 'EUR' });
 const eur = (productId: string, quantity: number, unitPriceMinor: number) => ({ productId, quantity, unitPriceMinor, vatCode: 'EXO' });
 const dossier = async (supplierId: string, lines: { productId: string; quantity: number; unitPriceMinor: number }[], extra: object = {}) => ok(await A.j.post('/imports', { supplierId, currency: 'EUR', exchangeRate: 3.4, lines, ...extra }), 201);
@@ -61,9 +61,9 @@ afterAll(teardownDb);
 
 describe('classification local / import', () => {
   it('explicite, reprise du fournisseur (jamais de la devise), filtrable ; un dossier impose l’import', async () => {
-    const local = await supplier(); const foreign = await german(); const p = await product();
-    const a = ok(await A.j.post('/purchase-orders', { supplierId: local, currency: 'EUR', lines: [{ productId: p, quantity: 1, unitPriceMinor: 100 }] }), 201); expect(a.purchaseType).toBe('local');
-    const b = ok(await A.j.post('/purchase-orders', { supplierId: foreign, currency: 'TND', lines: [{ productId: p, quantity: 1, unitPriceMinor: 100 }] }), 201); expect(b.purchaseType).toBe('import');
+    const local = await supplier({ currency: 'EUR' }); const foreign = await supplier({ isForeign: true, currency: 'TND' }); const p = await product();
+    const a = ok(await A.j.post('/purchase-orders', { supplierId: local, exchangeRate: 3.3, lines: [{ productId: p, quantity: 1, unitPriceMinor: 100 }] }), 201); expect(a.purchaseType).toBe('local');
+    const b = ok(await A.j.post('/purchase-orders', { supplierId: foreign, lines: [{ productId: p, quantity: 1, unitPriceMinor: 100 }] }), 201); expect(b.purchaseType).toBe('import');
     const c = ok(await A.j.post('/purchase-orders', { supplierId: foreign, purchaseType: 'local', lines: [{ productId: p, quantity: 1, unitPriceMinor: 100 }] }), 201); expect(c.purchaseType).toBe('local');
     expect(ok(await A.j.get(`/purchase-orders?purchaseType=local&supplierId=${foreign}`)).items.map((o: Any) => o.id)).toEqual([c.id]);
     const f = await dossier(foreign, [{ productId: p, quantity: 1, unitPriceMinor: 100 }]); expect(f).toMatchObject({ flow: 2, status: 'draft' });

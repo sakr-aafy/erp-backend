@@ -9,7 +9,7 @@ import { clearReferenceChecks, registerReferenceCheck } from '../src/services/re
 
 let A: Awaited<ReturnType<typeof companyWithAdmin>>, B: Awaited<ReturnType<typeof companyWithAdmin>>;
 const api = () => request(app);
-const mk = (token: string, body: object) => api().post('/api/v1/suppliers').set(authed(token)).send(body);
+const mk = (token: string, body: object) => api().post('/api/v1/suppliers').set(authed(token)).send({ currency: 'TND', ...body });
 beforeAll(async () => { await setupDb(); A = await companyWithAdmin('Alpha', 'admin@a.test'); B = await companyWithAdmin('Beta', 'admin@b.test'); });
 afterAll(async () => { clearReferenceChecks(); await teardownDb(); });
 
@@ -108,7 +108,8 @@ describe('fournisseur étranger : règle appliquée côté serveur', () => {
     const bad = await j.post('/suppliers', { name: 'Étranger sans devise', taxId: 'X-1', isForeign: true }); expect(bad.status).toBe(400); expect(bad.body.error.message).toMatch(/devise/i);
     const ok = await j.post('/suppliers', { name: 'Foreign GmbH', taxId: 'X-2', isForeign: true, currency: 'EUR' }); expect(ok.status).toBe(201);
     expect((await j.put(`/suppliers/${ok.body.id}`, { currency: null })).status).toBe(400); // retrait de la devise refusé
-    const local = await j.post('/suppliers', { name: 'Local', taxId: 'X-3' }); expect(local.status).toBe(201); expect((await j.put(`/suppliers/${local.body.id}`, { isForeign: true })).status).toBe(400); // passage à « étranger » sans devise refusé
+    const local = await j.post('/suppliers', { currency: 'TND', name: 'Local', taxId: 'X-3' }); expect(local.status).toBe(201); expect((await j.put(`/suppliers/${local.body.id}`, { isForeign: true, currency: null })).status).toBe(400); // la devise ne se retire pas
+    expect((await j.post('/suppliers', { name: 'Local sans devise', taxId: 'X-4' })).status).toBe(400); // obligatoire aussi pour un fournisseur local
     expect((await j.put(`/suppliers/${local.body.id}`, { isForeign: true, currency: 'EUR' })).status).toBe(200);
   });
 });

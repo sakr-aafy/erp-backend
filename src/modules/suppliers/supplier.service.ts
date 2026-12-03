@@ -137,6 +137,9 @@ const foreignNeedsCurrency = (foreign: boolean | undefined, currency: string | n
 async function prepare(companyId: Id, d: Input, existing?: Lean) {
   const isForeign = 'isForeign' in d ? d.isForeign : existing?.isForeign ?? false;
   foreignNeedsCurrency(isForeign, 'currency' in d ? d.currency : existing?.currency);
+  // Devise de paiement : obligatoire à la création ; une fois définie, elle se change mais ne se retire pas
+  if (!existing && !d.currency) throw AppError.badRequest('Devise de paiement obligatoire');
+  if (existing?.currency && 'currency' in d && !d.currency) throw AppError.badRequest('La devise de paiement ne peut pas être retirée : choisissez-en une autre');
   const out: Record<string, unknown> = { ...d };
   const country = phoneContext(d.address ? d.address.country : existing?.address?.country, isForeign);
   if ('taxId' in d) out.taxId = normalizeTaxId(d.taxId);

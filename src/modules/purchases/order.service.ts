@@ -8,7 +8,9 @@ import { ensureCounter, nextDocumentNumber } from '../../services/numbering.serv
 import { startOfDay } from '../../services/fiscal.service.js';
 import { assertCanOrder, assertSupplierActive } from '../suppliers/supplier.service.js';
 import { rangeFilter } from '../sales/document.http.js';
-import { buildPurchaseLines, loadSupplier, purchaseLineBody, supplierCurrency } from './purchase.builder.js';
+import { buildPurchaseLines, documentCurrency, loadSupplier, purchaseLineBody } from './purchase.builder.js';
+import { computeDocument } from '../../services/calculation.service.js';
+import { progressOfOrder, serviceProducts, trackingOf } from './order.tracking.js';
 import { currencies, rateFor } from './purchase.money.js';
 import { addressesDto, orderAddresses } from './purchase.addresses.js';
 import { classificationBody, classificationDto, classify } from './purchase.common.js';
@@ -17,15 +19,27 @@ type Id = Types.ObjectId; type Lean = PurchaseOrderDoc & { _id: Id; createdAt?: 
 export const orderBody = z.object({ supplierAddressId: objectId.nullable().optional(), receivingWarehouseId: objectId.nullable().optional(), supplierId: objectId, orderDate: z.coerce.date().optional(), expectedDate: z.coerce.date().optional(), lines: z.array(purchaseLineBody).min(1).max(300), notes: z.string().trim().max(2000).optional(),
   /** Absent : conditions de la fiche fournisseur. */
   paymentTerms: z.string().trim().max(500).optional(),
-  /** Devise de la commande (par défaut celle du fournisseur) ; le taux n'est qu'indicatif à ce stade. */
+  /** Facultative : la devise vient de la fiche fournisseur ; une valeur différente est refusée. Le taux n'est qu'indicatif. */
   currency: z.string().trim().length(3).toUpperCase().optional(), exchangeRate: z.number().gt(0).max(1e6).optional(), ...classificationBody }).strict();
 type Body = z.infer<typeof orderBody>;
+export const previewBody = z.object({ currency: z.string().trim().length(3).toUpperCase().optional(), date: z.coerce.date().optional(), lines: z.array(purchaseLineBody).min(1).max(300) }).strict();
+
+/** TTC d'une ligne seule, par le service de calcul unique (information ; la TVA du document reste calculée par taux). */
+type Taxed = { quantity: number; unitPriceMinor: number; discountPct?: number | null | undefined; vat?: { code?: string | null | undefined; regime?: string | null | undefined; ratePct?: number | null | undefined } | null | undefined };
+const lineTtc = (l: Taxed) => computeDocument({ lines: [{ quantity: l.quantity, unitPriceMinor: l.unitPriceMinor, discountPct: l.discountPct ?? 0, vatCode: l.vat?.code ?? '', vatRegime: (l.vat?.regime ?? 'exempt') as never, vatRatePct: l.vat?.ratePct ?? 0 }] }).totals.totalTtcMinor;
+
+/** Aperçu des montants d'un document d'achat en cours de saisie : mêmes règles et même calcul qu'à l'enregistrement, rien n'est écrit. */
+export async function preview(companyId: Id, b: z.infer<typeof previewBody>) {
+  const c = await currencies(companyId); const currency = b.currency ?? c.base; c.assert(currency);
+  const built = await buildPurchaseLines(companyId, b.lines, startOfDay(b.date ?? new Date()), undefined, { currency, baseCurrency: c.base, exempt: () => true });
+  return { currency, lines: built.lines.map((l) => ({ netHtMinor: l.netHtMinor, ttcMinor: lineTtc(l), vat: l.vat })), totals: built.totals };
+}
 
 export const toDto = (o: Lean) => ({
   id: o._id.toString(), ...addressesDto(o), number: o.number, status: o.status, supplierId: o.supplierId.toString(), supplier: o.supplier, orderDate: o.orderDate, expectedDate: o.expectedDate ?? null, notes: o.notes ?? null, paymentTerms: o.paymentTerms ?? null, totals: o.totals,
   currency: o.currency ?? null, exchangeRate: o.exchangeRate ?? null, ...classificationDto(o),
   lines: o.lines.map((l) => ({ id: (l as { _id: Id })._id.toString(), productId: l.productId?.toString() ?? null, reference: l.reference ?? null, designation: l.designation, unit: l.unit ?? null, quantity: l.quantity, unitPriceMinor: l.unitPriceMinor, discountPct: l.discountPct ?? 0,
-    vat: l.vat, netHtMinor: l.netHtMinor, stockable: l.stockable ?? !!l.productId, receivedQty: l.receivedQty ?? 0, invoicedQty: l.invoicedQty ?? 0, remainingQty: Math.max(0, l.quantity - (l.receivedQty ?? 0)), toInvoiceQty: Math.max(0, l.quantity - (l.invoicedQty ?? 0)) })),
+    vat: l.vat, netHtMinor: l.netHtMinor, ttcMinor: lineTtc(l), stockable: l.stockable ?? !!l.productId, receivedQty: l.receivedQty ?? 0, invoicedQty: l.invoicedQty ?? 0, remainingQty: Math.max(0, l.quantity - (l.receivedQty ?? 0)), toInvoiceQty: Math.max(0, l.quantity - (l.invoicedQty ?? 0)) })),
   confirmedAt: o.confirmedAt ?? null, cancelReason: o.cancelReason ?? null, editable: o.status === 'draft', createdAt: o.createdAt });
 
 export async function list(companyId: Id, f: { q?: string | undefined; status?: string | undefined; open?: boolean | undefined; supplierId?: string | undefined; purchaseType?: string | undefined; importDossierId?: string | undefined; from?: Date | undefined; to?: Date | undefined; page: number; limit: number; sort?: string | undefined }) {
@@ -34,14 +48,18 @@ export async function list(companyId: Id, f: { q?: string | undefined; status?: 
   if (f.open) filter.status = { $in: ['confirmed', 'partially_received'] } as never; // commandes en cours
   const r = rangeFilter(f.from, f.to); if (r) filter.orderDate = r;
   if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { 'supplier.name': rx }]; }
-  const [items, total] = await Promise.all([PurchaseOrder.find(filter).select('-lines').sort(buildSort(f.sort, ['number', 'orderDate', 'createdAt'], { orderDate: -1, _id: -1 })).skip((f.page - 1) * f.limit).limit(f.limit).lean(), PurchaseOrder.countDocuments(filter)]);
-  return { items: items.map((o) => ({ ...toDto({ ...o, lines: [] } as unknown as Lean), lines: undefined })), total, page: f.page, limit: f.limit };
+  const [items, total] = await Promise.all([PurchaseOrder.find(filter).sort(buildSort(f.sort, ['number', 'orderDate', 'createdAt'], { orderDate: -1, _id: -1 })).skip((f.page - 1) * f.limit).limit(f.limit).lean(), PurchaseOrder.countDocuments(filter)]);
+  const services = await serviceProducts(companyId, items as unknown as Lean[]);
+  return { items: items.map((o) => ({ ...toDto({ ...o, lines: [] } as unknown as Lean), lines: undefined, ...progressOfOrder(o as unknown as Lean, services) })), total, page: f.page, limit: f.limit };
 }
 export async function getOwn(companyId: Id, id: string, session?: ClientSession) { const o = await PurchaseOrder.findOne({ _id: id, companyId }).session(session ?? null).lean(); if (!o) throw AppError.notFound('Commande introuvable'); return o as Lean; }
 export const get = async (c: Id, id: string) => toDto(await getOwn(c, id));
+export const tracking = async (c: Id, id: string) => trackingOf(c, await getOwn(c, id));
 
-async function currencyOf(companyId: Id, b: Body, sup: Parameters<typeof supplierCurrency>[0], session: ClientSession, current?: { currency?: string | null | undefined; exchangeRate?: number | null | undefined }) {
-  const c = await currencies(companyId, session); const currency = b.currency ?? current?.currency ?? supplierCurrency(sup, c.base); c.assert(currency);
+async function currencyOf(companyId: Id, b: Body, sup: Parameters<typeof documentCurrency>[0], session: ClientSession, current?: { currency?: string | null | undefined; exchangeRate?: number | null | undefined }) {
+  const c = await currencies(companyId, session);
+  // Commande existante : sa devise est conservée, même si la fiche a changé depuis (antérieure aux devises : devise de base)
+  const currency = documentCurrency(sup, b.currency, current && (current.currency ?? c.base)); c.assert(currency);
   const typed = b.exchangeRate ?? (currency === current?.currency ? current?.exchangeRate ?? undefined : undefined);
   return { base: c.base, currency, exchangeRate: currency === c.base ? 1 : typed === undefined ? undefined : rateFor(c, currency, typed, 'de la commande') };
 }

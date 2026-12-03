@@ -135,6 +135,8 @@ const purchaseInvoiceSchema = new Schema({
   ...currencyFields, exchangeRateDate: Date, base: baseTotals,
   /** Échéances : montants en devise de la facture ; les règlements les soldent dans l'ordre. */
   schedule: [new Schema({ dueDate: { type: Date, required: true }, amountMinor: { type: Number, required: true } }, { _id: false })],
+  /** Conditions de paiement convenues, copiées à la saisie. */
+  paymentTerms: String,
   /** N° fournisseur normalisé (casse et espaces) : unicité par fournisseur et société. */
   supplierRefKey: String,
   /** Facture antérieure dont l'entrée en stock est à vérifier manuellement : plus aucune réception ne s'y rattache. */

@@ -15,6 +15,7 @@ import { minorInt } from '../parties/party.shared.js';
 import { resolveAddress, type AddressSnapshot } from '../parties/delivery-address.js';
 import { resolveRate } from '../imports/import.service.js';
 import { rangeFilter } from '../sales/document.http.js';
+import { BILLING_STATE_LABEL, weightedProgress } from '../sales/tracking.js';
 import { addressesDto, receivingSnapshot } from './purchase.addresses.js';
 import { assertQuantities, carriedOver } from '../products/units.js';
 import { supplierCurrency } from './purchase.builder.js';
@@ -142,19 +143,27 @@ async function prepare(companyId: Id, b: Body, session: ClientSession, current?:
     purchaseType: kind.purchaseType, importDossierId: kind.importDossierId ?? null, currency, exchangeRate: b.exchangeRate ?? rates[0], lines, supplierAddress, receivingAddress: await receivingSnapshot(companyId, b.warehouseId, session), flow: 2 } };
 }
 
+/** Facturation d'une réception validée (hors importation) : pondérée par la valeur d'entrée de chaque ligne. */
+function billingOf(r: Lean, lines: { quantity: number; invoicedQty: number; valueMinor: number }[]) {
+  if (r.status !== 'validated' || r.importFileId) return null;
+  const p = weightedProgress(lines.filter((l) => l.quantity > 0).map((l) => ({ quantity: l.quantity, done: l.invoicedQty, weight: l.valueMinor })));
+  return { ...p, label: BILLING_STATE_LABEL[p.state] };
+}
 export async function list(companyId: Id, f: { q?: string | undefined; status?: string | undefined; purchaseOrderId?: string | undefined; supplierId?: string | undefined; purchaseType?: string | undefined; importDossierId?: string | undefined; from?: Date | undefined; to?: Date | undefined; page: number; limit: number }) {
   const r = rangeFilter(f.from, f.to);
   const filter: Record<string, unknown> = { companyId, ...(f.status && { status: f.status }), ...(f.purchaseOrderId && { purchaseOrderId: f.purchaseOrderId }), ...(f.supplierId && { supplierId: f.supplierId }), ...(f.purchaseType && { purchaseType: f.purchaseType }), ...(f.importDossierId && { importDossierId: f.importDossierId }), ...(r && { receiptDate: r }) };
   if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { deliveryNoteRef: rx }, { 'supplier.name': rx }]; }
   const [items, total] = await Promise.all([GoodsReceipt.find(filter).sort({ receiptDate: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), GoodsReceipt.countDocuments(filter)]);
-  return { items: items.map((r) => { const d = toDto(r as unknown as Lean); const accepted = round3(d.lines.reduce((s, l) => s + l.quantity, 0)); const toInvoice = round3(d.lines.reduce((s, l) => s + l.toInvoiceQty, 0)); return { ...d, lines: undefined, acceptedQty: accepted, toInvoiceQty: toInvoice }; }), total, page: f.page, limit: f.limit };
+  return { items: items.map((r) => { const d = toDto(r as unknown as Lean); const accepted = round3(d.lines.reduce((s, l) => s + l.quantity, 0)); const toInvoice = round3(d.lines.reduce((s, l) => s + l.toInvoiceQty, 0)); return { ...d, lines: undefined, acceptedQty: accepted, toInvoiceQty: toInvoice, billing: billingOf(r as unknown as Lean, d.lines) }; }), total, page: f.page, limit: f.limit };
 }
 export async function getOwn(companyId: Id, id: string, session?: ClientSession) { const r = await GoodsReceipt.findOne({ _id: id, companyId }).session(session ?? null).lean(); if (!r) throw AppError.notFound('Réception introuvable'); return r as unknown as Lean; }
 export async function get(companyId: Id, id: string) {
   const r = await getOwn(companyId, id);
   const [links, movements] = await Promise.all([PurchaseLink.find({ companyId, receiptId: r._id, kind: 'invoice_receipt' }).sort({ createdAt: 1 }).lean(), StockMovement.find({ companyId, 'source.id': r._id }).sort({ createdAt: 1, _id: 1 }).lean()]);
   const invoices = await PurchaseInvoice.find({ companyId, _id: { $in: links.map((l) => l.invoiceId!) } }).select('number supplierInvoiceNumber').lean();
-  return { ...toDto(r), warnings: r.status === 'draft' ? await importWarnings(companyId, r.supplierId, r.lines.map((l) => l.productId), r.importDossierId) : [],
+  const order = r.purchaseOrderId ? await PurchaseOrder.findOne({ _id: r.purchaseOrderId, companyId }).select('number').lean() : null;
+  const dto = toDto(r);
+  return { ...dto, orderNumber: order?.number ?? null, billing: billingOf(r, dto.lines), warnings: r.status === 'draft' ? await importWarnings(companyId, r.supplierId, r.lines.map((l) => l.productId), r.importDossierId) : [],
     invoiceLinks: links.map((l) => { const i = invoices.find((x) => String(x._id) === String(l.invoiceId)); return { id: l._id.toString(), receiptLineId: String(l.receiptLineId), invoiceId: String(l.invoiceId), invoiceNumber: i?.number ?? null, supplierInvoiceNumber: i?.supplierInvoiceNumber ?? null, quantity: l.quantity, status: l.status, removeReason: l.removeReason ?? null, auto: !!l.auto, migrated: !!l.migrated,
       provisionalMinor: l.valuation?.provisionalMinor ?? null, finalMinor: l.valuation?.finalMinor ?? null, appliedMinor: l.valuation?.appliedMinor ?? 0, varianceMinor: l.valuation?.varianceMinor ?? 0 }; }),
     movements: movements.map((m) => ({ id: m._id.toString(), reason: m.reason, direction: m.direction, quantity: m.quantity, valueMinor: m.valueMinor, productId: m.productId.toString(), at: (m as unknown as { createdAt: Date }).createdAt })) };

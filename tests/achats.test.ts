@@ -17,7 +17,7 @@ const OPENING = 1_000_000_000;
 const ok = (r: { status: number; body: Any }, status = 200) => { expect(r.status, JSON.stringify(r.body)).toBe(status); return r.body; };
 const refused = (r: { status: number; body: Any }, code: string, status = 409) => { expect(r.status, JSON.stringify(r.body)).toBe(status); expect(r.body.error.code).toBe(code); return r.body; };
 const product = async (c: LCtx = A, extra: object = {}) => ok(await c.j.post('/products', { reference: `M${++seq}`, name: `Machine ${seq}`, unitId: c.unitId, vatRateCode: 'EXO', purchasePriceMinor: 1000, salePriceMinor: 900_000, ...extra }), 201).id as string;
-const supplier = async (extra: object = {}, c: LCtx = A) => ok(await c.j.post('/suppliers', { name: `Fournisseur ${++seq}`, taxId: `AF-${seq}`, ...extra }), 201).id as string;
+const supplier = async (extra: object = {}, c: LCtx = A) => ok(await c.j.post('/suppliers', { currency: 'TND', name: `Fournisseur ${++seq}`, taxId: `AF-${seq}`, ...extra }), 201).id as string;
 const german = () => supplier({ isForeign: true, currency: 'EUR' });
 /** Facture en EUR (2 décimales) : 10 machines à 1 000,00 EUR = 10 000 EUR. */
 const draftInvoice = async (supplierId: string, lines: object[], extra: object = {}) => ok(await A.j.post('/purchase-invoices', { supplierId, supplierInvoiceNumber: `F-${++seq}`, lines, ...extra }), 201);
@@ -182,7 +182,8 @@ describe('E — paiements multidevises', () => {
   it('un règlement pour plusieurs factures ; devises mêlées refusées ; l’annulation rouvre tout ; fournisseur archivé réglable', async () => {
     const s = await supplier(); const p = await product();
     const a = await invoice(s, [{ productId: p, quantity: 1, unitPriceMinor: 100_000, vatCode: 'EXO' }]); const b = await invoice(s, [{ productId: p, quantity: 1, unitPriceMinor: 200_000, vatCode: 'EXO' }]);
-    const eur = await invoice(s, [eurLine(p, 1, 1_000)], { currency: 'EUR', exchangeRate: 3 });
+    // La devise suit la fiche : le fournisseur passe en EUR le temps de cette facture ; les précédentes restent en TND
+    ok(await A.j.put(`/suppliers/${s}`, { currency: 'EUR' })); const eur = await invoice(s, [eurLine(p, 1, 1_000)], { exchangeRate: 3 }); ok(await A.j.put(`/suppliers/${s}`, { currency: 'TND' }));
     refused(await pay(s, { allocations: [{ purchaseInvoiceId: a.id, amountMinor: 1_000 }, { purchaseInvoiceId: eur.id, amountMinor: 100 }] }), 'CURRENCY_MISMATCH');
     refused(await pay(s, { amountMinor: 1_000, allocations: [{ purchaseInvoiceId: a.id, amountMinor: 2_000 }] }), 'AMOUNT_EXCEEDED', 422);
     ok(await A.j.post(`/suppliers/${s}/status`, { status: 'archived', reason: 'Fin de relation' }));
