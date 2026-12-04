@@ -1,6 +1,7 @@
 import type { PipelineStage, QueryFilter as FilterQuery, Types } from 'mongoose';
 import { DeliveryNote, Invoice, Payment, Proforma, Quotation } from '../../models/sales.model.js';
 import * as receipts from '../payments/receipt.service.js';
+import { situation } from './customer.account.js';
 import { ALLOCATED_EXPR } from '../payments/receipt.lines.js';
 import { AppError } from '../../utils/errors.js';
 import { escapeRegex } from '../../utils/pagination.js';
@@ -132,7 +133,8 @@ const paymentRow = (p: Awaited<ReturnType<typeof receipts.get>> | Awaited<Return
 export async function payments(companyId: Id, customerId: string, perms: Perms, q: { page: number; limit: number }) {
   const c = await getOwn(companyId, customerId);
   const fin = await finance(companyId, customerId);
-  const [found, unpaid] = await Promise.all([
+  const [account, found, unpaid] = await Promise.all([
+    situation(companyId, customerId),
     receipts.list(companyId, { customerId, page: q.page, limit: q.limit }),
     Invoice.find({ companyId, customerId: c._id, status: 'validated', type: 'invoice', paymentStatus: { $ne: 'paid' } }).sort({ issueDate: 1 }).limit(100).select('number issueDate totals paidMinor creditedMinor paymentStatus schedule').lean(),
   ]);
@@ -140,7 +142,7 @@ export async function payments(companyId: Id, customerId: string, perms: Perms, 
   const withAccount = perms.has('treasury:view');
   const today = startOfUtcDay();
   return {
-    finance: fin, items: found.items.map((p) => ({ ...paymentRow(p, withAccount), cancelledAt: p.cancelledAt })), total: found.total, page: q.page, limit: q.limit, canSeeAccounts: withAccount,
+    finance: fin, situation: account, items: found.items.map((p) => ({ ...paymentRow(p, withAccount), cancelledAt: p.cancelledAt })), total: found.total, page: q.page, limit: q.limit, canSeeAccounts: withAccount,
     unpaidInvoices: unpaid.map((i) => {
       const remaining = Math.max(0, n(i.totals?.totalPayableMinor) - n(i.paidMinor) - n(i.creditedMinor));
       const due = (i.schedule ?? []).filter((s) => n(s.amountMinor) - n(s.paidMinor) - n(s.creditedMinor) > 0).sort((a, b) => +new Date(a.dueDate) - +new Date(b.dueDate))[0];

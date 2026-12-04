@@ -11,6 +11,7 @@ import { actor, decimalsOf, send } from './customer.controller.js';
 import * as svc from './customer.service.js';
 import * as detail from './customer.detail.service.js';
 import * as extra from './customer.extra.service.js';
+import * as account from './customer.account.js';
 import { MAX_DOC_BYTES } from './customer.files.js';
 import { customerBalanceCheck } from '../invoices/invoice.service.js';
 import * as v from './customer.validator.js';
@@ -68,6 +69,28 @@ customerRoutes.get('/:id/statement', can('customers:view', 'accounting:view'), v
     { header: 'Reste dû', key: 'remaining', width: 14, align: 'right', value: (r) => (r.type === 'credit_note' ? '' : m(r.remaining)) },
   ], rows);
   await audit(req, { action: 'export', resource: 'customer-statement', resourceId: pid(req), meta: { format } });
+  send(res, out);
+}));
+
+// ---- Grand livre client (relevé du compte, construit à partir des factures, avoirs et encaissements) ----
+customerRoutes.get('/:id/ledger', can('customers:view', 'invoices:view'), validate({ params: v.idParam, query: v.ledgerQuery }), h(async (req: Request, res: Response) => res.json(await account.ledger(cid(req), pid(req), req.query as never))));
+customerRoutes.get('/:id/ledger/export', can('customers:view', 'invoices:view'), validate({ params: v.idParam, query: v.ledgerExportQuery }), h(async (req: Request, res: Response) => {
+  const q = req.query as unknown as account.LedgerFilter & { format: 'xlsx' | 'csv' | 'pdf' };
+  const l = await account.ledger(cid(req), pid(req), q); const fr = (d: string) => (d ? d.split('-').reverse().join('/') : '');
+  // Tableur : valeurs numériques signées (positif = débiteur). PDF : montant et sens (D / C).
+  const units = (x: number) => x / 10 ** l.decimals;
+  const text = (x: number) => { const [i, dec] = Math.abs(units(x)).toFixed(l.decimals).split('.'); return `${i!.replace(/\B(?=(\d{3})+(?!\d))/g, ' ')}${dec ? `,${dec}` : ''}`; };
+  const amount = (x: number | null) => (x === null ? '' : q.format === 'pdf' ? text(x) : units(x));
+  const balance = (x: number | null) => (x === null ? '' : q.format === 'pdf' ? `${text(x)}${x > 0 ? ' D' : x < 0 ? ' C' : ''}` : units(x));
+  const subtitle = `Client : ${l.customer.name}${l.customer.code ? ` (${l.customer.code})` : ''} — période du ${fr(l.from)} au ${fr(l.to)} — devise ${l.currency}${l.filtered ? ' — lignes filtrées' : ''} — balance positive : client débiteur`;
+  const out = await renderTable(q.format, 'grand-livre-client', `Grand livre client — ${l.customer.name}`, subtitle, [
+    { header: 'Date', key: 'date', width: 12, value: (r) => fr(r.date) },
+    { header: 'Document', key: 'document', width: 60, value: (r) => r.document },
+    { header: `Débit (${l.currency})`, key: 'debit', width: 16, align: 'right', value: (r) => amount(r.debit) },
+    { header: `Crédit (${l.currency})`, key: 'credit', width: 16, align: 'right', value: (r) => amount(r.credit) },
+    { header: `Balance (${l.currency})`, key: 'balance', width: 18, align: 'right', value: (r) => balance(r.balance) },
+  ], account.ledgerRows(l));
+  await audit(req, { action: 'export', resource: 'customer-ledger', resourceId: pid(req), meta: { format: q.format, from: l.from, to: l.to, type: q.type, q: q.q } });
   send(res, out);
 }));
 

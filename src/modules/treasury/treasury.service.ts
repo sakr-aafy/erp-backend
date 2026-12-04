@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import type { QueryFilter, Types } from 'mongoose';
+import { Types, type QueryFilter } from 'mongoose';
 import { BankReconciliation, SupplierPayment, TreasuryAccount, TreasuryAdjustment, TreasuryMovement, TreasuryTransfer, type TreasuryAccountDoc, type TreasuryAdjustmentDoc, type TreasuryMovementDoc } from '../../models/finance.model.js';
 import { Payment } from '../../models/sales.model.js';
 import { Customer } from '../../models/customer.model.js';
 import { once, type Idem } from '../../services/idempotency.js';
 import { AppError } from '../../utils/errors.js';
-import { objectId } from '../../utils/pagination.js';
+import { escapeRegex, objectId } from '../../utils/pagination.js';
 import { withTransaction } from '../../utils/transaction.js';
 import { emitDomainEvent } from '../../services/domain-events.js';
 import { ensureCounter, nextDocumentNumber } from '../../services/numbering.service.js';
@@ -120,10 +120,20 @@ export async function cancelTransfer(companyId: Id, userId: Id, id: string, reas
     return trDto(t as never);
   });
 }
-export async function listTransfers(companyId: Id, f: { page: number; limit: number; accountId?: string | undefined }) {
-  const filter: QueryFilter<typeof TreasuryTransfer extends never ? never : Record<string, unknown>> = { companyId }; if (f.accountId) (filter as Record<string, unknown>).$or = [{ fromAccountId: f.accountId }, { toAccountId: f.accountId }];
-  const [items, total] = await Promise.all([TreasuryTransfer.find(filter as never).sort({ date: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), TreasuryTransfer.countDocuments(filter as never)]);
-  return { items: items.map((t) => trDto(t as never)), total, page: f.page, limit: f.limit };
+export interface TransferFilter { page: number; limit: number; accountId?: string | undefined; fromAccountId?: string | undefined; toAccountId?: string | undefined; status?: string | undefined; q?: string | undefined; from?: Date | undefined; to?: Date | undefined }
+/** Virements internes filtrés ; le total porte sur tout le résultat (virements annulés exclus). Ni recette ni dépense. */
+export async function listTransfers(companyId: Id, f: TransferFilter) {
+  const filter: Record<string, unknown> = { companyId }; const and: Record<string, unknown>[] = [];
+  const oid = (v: string) => new Types.ObjectId(v);
+  if (f.accountId) and.push({ $or: [{ fromAccountId: oid(f.accountId) }, { toAccountId: oid(f.accountId) }] });
+  if (f.fromAccountId) filter.fromAccountId = oid(f.fromAccountId); if (f.toAccountId) filter.toAccountId = oid(f.toAccountId);
+  if (f.status) filter.status = f.status; const r = rangeFilter(f.from, f.to); if (r) filter.date = r;
+  if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); and.push({ $or: [{ number: rx }, { reference: rx }, { note: rx }] }); }
+  if (and.length) filter.$and = and;
+  const [items, total, sums] = await Promise.all([TreasuryTransfer.find(filter as never).sort({ date: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), TreasuryTransfer.countDocuments(filter as never),
+    TreasuryTransfer.aggregate<{ _id: string; count: number; amount: number }>([{ $match: filter }, { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amountMinor' } } }])]);
+  const of = (k: string) => sums.find((x) => x._id === k);
+  return { items: items.map((t) => trDto(t as never)), total, page: f.page, limit: f.limit, totals: { count: of('active')?.count ?? 0, amountMinor: of('active')?.amount ?? 0, excludedCount: of('cancelled')?.count ?? 0 } };
 }
 
 // ---------- Rapprochement bancaire ----------

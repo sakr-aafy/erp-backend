@@ -6,9 +6,10 @@ import { validate } from '../../middlewares/validate.js';
 import { authenticate, requirePermission as can } from '../../middlewares/auth.js';
 import { audit } from '../../services/audit.service.js';
 import { AppError } from '../../utils/errors.js';
-import { exportFormat, objectId, paginationQuery } from '../../utils/pagination.js';
+import { boolQuery, exportFormat, objectId, paginationQuery } from '../../utils/pagination.js';
 import { Setting } from '../../models/setting.model.js';
 import { EXPENSE_STATUSES } from '../../models/finance.model.js';
+import { PAYMENT_METHODS } from '../../models/sales.model.js';
 import { renderTable, type ExportFormat } from '../../services/export.service.js';
 import { dateRange, idParam } from '../sales/document.http.js';
 import * as svc from './expense.service.js';
@@ -19,22 +20,25 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 *
 const uploadOne: RequestHandler = (req, res, next) => upload.single('file')(req, res, (err) => {
   if (!err) return next(); if (err instanceof multer.MulterError) return next(new AppError(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400, err.code === 'LIMIT_FILE_SIZE' ? 'Fichier trop volumineux (5 Mo max)' : 'Fichier invalide', 'UPLOAD_ERROR')); next(err);
 });
+const who = (r: Request): svc.Who => ({ userId: r.auth!.userId, name: r.auth!.name });
 const reason = z.object({ reason: z.string().trim().min(3).max(300) }).strict();
 const sub = z.object({ id: objectId, sub: objectId });
 
 export const expenseCategoryRoutes = Router();
 expenseCategoryRoutes.use(authenticate);
 expenseCategoryRoutes.get('/', can('expenses:view'), h(async (req: Request, res: Response) => res.json(await svc.listCategories(cid(req)))));
-expenseCategoryRoutes.post('/', can('expenses:create'), validate({ body: svc.categoryBody }), h(async (req: Request, res: Response) => { const c = await svc.createCategory(cid(req), req.body); await audit(req, { action: 'create', resource: 'expense-category', resourceId: c.id, meta: { name: c.name } }); res.status(201).json(c); }));
-expenseCategoryRoutes.put('/:id', can('expenses:update'), validate({ params: idParam, body: svc.categoryBody }), h(async (req: Request, res: Response) => { const c = await svc.updateCategory(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'expense-category', resourceId: c.id }); res.json(c); }));
+expenseCategoryRoutes.post('/', can('expenses:create'), validate({ body: svc.categoryBody }), h(async (req: Request, res: Response) => { const c = await svc.createCategory(cid(req), who(req), req.body); await audit(req, { action: 'create', resource: 'expense-category', resourceId: c.id, meta: { name: c.name } }); res.status(201).json(c); }));
+expenseCategoryRoutes.put('/:id', can('expenses:update'), validate({ params: idParam, body: svc.categoryBody }), h(async (req: Request, res: Response) => { const c = await svc.updateCategory(cid(req), who(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'expense-category', resourceId: c.id, meta: { name: c.name, isActive: c.isActive } }); res.json(c); }));
+expenseCategoryRoutes.post('/:id/archive', can('expenses:update'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const c = await svc.archiveCategory(cid(req), who(req), pid(req)); await audit(req, { action: 'archive', resource: 'expense-category', resourceId: c.id, meta: { name: c.name } }); res.json(c); }));
 expenseCategoryRoutes.delete('/:id', can('expenses:delete'), validate({ params: idParam }), h(async (req: Request, res: Response) => { await svc.removeCategory(cid(req), pid(req)); await audit(req, { action: 'delete', resource: 'expense-category', resourceId: pid(req) }); res.status(204).end(); }));
 
-const listQ = paginationQuery.extend({ status: z.enum(EXPENSE_STATUSES).optional(), categoryId: objectId.optional(), ...dateRange, sort: z.string().regex(/^-?(number|date|amountMinor|createdAt)$/).optional() });
+const filters = { status: z.enum(EXPENSE_STATUSES).optional(), categoryId: objectId.optional(), direct: boolQuery.optional(), method: z.enum(PAYMENT_METHODS).optional(), accountId: objectId.optional(), beneficiary: z.string().trim().max(150).optional(), ...dateRange };
+const listQ = paginationQuery.extend({ ...filters, sort: z.string().regex(/^-?(number|date|amountMinor|createdAt)$/).optional() });
 export const expenseRoutes = Router();
 expenseRoutes.use(authenticate);
 expenseRoutes.get('/', can('expenses:view'), validate({ query: listQ }), h(async (req: Request, res: Response) => res.json(await svc.list(cid(req), req.query as never))));
 expenseRoutes.get('/summary', can('expenses:view'), validate({ query: z.object(dateRange) }), h(async (req: Request, res: Response) => res.json(await svc.summary(cid(req), req.query as never))));
-expenseRoutes.get('/export', can('expenses:view'), validate({ query: z.object({ q: z.string().max(100).optional(), status: z.enum(EXPENSE_STATUSES).optional(), categoryId: objectId.optional(), ...dateRange, format: exportFormat }) }), h(async (req: Request, res: Response) => {
+expenseRoutes.get('/export', can('expenses:view'), validate({ query: z.object({ q: z.string().max(100).optional(), ...filters, format: exportFormat }) }), h(async (req: Request, res: Response) => {
   const f = req.query as unknown as { format: ExportFormat }; const rows = await svc.listAll(cid(req), req.query as never); const s = await Setting.findOne({ companyId: cid(req) }).lean(); const d = s?.currencies.find((c) => c.code === s.baseCurrency)?.decimals ?? 3;
   const out = await renderTable(f.format, 'depenses', 'Dépenses', `${rows.length} dépense(s)`, [{ header: 'N°', key: 'n', width: 16, value: (e) => e.number }, { header: 'Date', key: 'd', width: 12, value: (e) => e.date }, { header: 'Catégorie', key: 'c', width: 20, value: (e) => e.categoryName },
     { header: 'Bénéficiaire', key: 'b', width: 28, value: (e) => e.beneficiary ?? '' }, { header: 'Montant', key: 'a', width: 14, align: 'right', value: (e) => e.amountMinor / 10 ** d }, { header: 'Statut', key: 's', width: 12, value: (e) => e.status }], rows);

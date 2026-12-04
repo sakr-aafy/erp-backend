@@ -283,8 +283,20 @@ export async function list(companyId: Id, f: PaymentFilter) {
   if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { reference: rx }, { 'supplier.name': rx }, { 'cheque.number': rx }]; }
   // Avances disponibles : part non affectée supérieure aux imputations actives
   if (f.advances) Object.assign(filter, { status: 'active', $expr: { $gt: [{ $ifNull: ['$unallocatedMinor', 0] }, { $sum: { $map: { input: { $filter: { input: { $ifNull: ['$applications', []] }, as: 'a', cond: { $ne: ['$$a.status', 'cancelled'] } } }, as: 'x', in: '$$x.amountMinor' } } }] } });
-  const [items, total] = await Promise.all([SupplierPayment.find(filter).sort(f.chequeStatus ? { 'cheque.dueDate': 1, _id: 1 } : { paidAt: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), SupplierPayment.countDocuments(filter)]);
-  return { items: items.map((p) => dto(p as never)), total, page: f.page, limit: f.limit };
+  const [items, total, totals] = await Promise.all([SupplierPayment.find(filter).sort(f.chequeStatus ? { 'cheque.dueDate': 1, _id: 1 } : { paidAt: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), SupplierPayment.countDocuments(filter), totalsOf(companyId, { ...filter, companyId })]);
+  return { items: items.map((p) => dto(p as never)), total, page: f.page, limit: f.limit, totals };
+}
+/** Totaux de TOUT le résultat filtré, par devise (jamais additionnés entre elles). Annulés et rejetés sont comptés à part. */
+async function totalsOf(companyId: Id, match: QueryFilter<SupplierPaymentDoc>) {
+  const c = await currencies(companyId);
+  const active = { $eq: [{ $ifNull: ['$status', 'active'] }, 'active'] };
+  const waiting = { $and: [active, { $ne: [{ $ifNull: ['$cheque.number', null] }, null] }, { $ne: ['$cheque.status', 'cashed'] }] };
+  const amount = { $ifNull: ['$foreignAmountMinor', '$amountMinor'] };
+  const when = (cond: object, value: unknown) => ({ $sum: { $cond: [cond, value, 0] } });
+  const rows = await SupplierPayment.aggregate<{ _id: string; count: number; amount: number; pending: number; excludedCount: number }>([{ $match: match as never },
+    { $group: { _id: { $ifNull: ['$currency', c.base] }, count: when(active, 1), amount: when(active, amount), pending: when(waiting, amount), excludedCount: when({ $not: [active] }, 1) } }, { $sort: { _id: 1 } }]);
+  return { baseCurrency: c.base, excludedCount: rows.reduce((s, r) => s + r.excludedCount, 0),
+    byCurrency: rows.filter((r) => r.count).map((r) => ({ currency: r._id, count: r.count, amountMinor: r.amount, pendingChequesMinor: r.pending, cashedMinor: r.amount - r.pending })) };
 }
 export async function get(companyId: Id, id: string) { const p = await SupplierPayment.findOne({ _id: id, companyId }).lean(); if (!p) throw AppError.notFound('Règlement introuvable'); return dto(p as never); }
 /** Factures ouvertes d'un fournisseur (saisie d'un règlement ou d'une imputation). */

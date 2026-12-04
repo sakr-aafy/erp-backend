@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { assertExpenseFree } from '../imports/dossier.service.js';
-import type { QueryFilter, Types } from 'mongoose';
-import { AccountingSettings, Expense, ExpenseCategory, TreasuryAccount, type ExpenseDoc } from '../../models/finance.model.js';
+import { Types, type QueryFilter } from 'mongoose';
+import { AccountingSettings, Expense, ExpenseCategory, TreasuryAccount, type ExpenseCategoryDoc, type ExpenseDoc } from '../../models/finance.model.js';
 import { PAYMENT_METHODS } from '../../models/sales.model.js';
 import { AppError } from '../../utils/errors.js';
 import { buildSort, escapeRegex, objectId } from '../../utils/pagination.js';
@@ -17,18 +17,50 @@ import { once, type Idem } from '../../services/idempotency.js';
 type Id = Types.ObjectId; type Lean = ExpenseDoc & { _id: Id; createdAt?: Date };
 
 // ---------- Catégories ----------
-export const categoryBody = z.object({ name: z.string().trim().min(2).max(80), accountCode: z.string().trim().max(30).optional(), isActive: z.boolean().optional() }).strict();
-const catDto = (c: { _id: Id; name: string; accountCode?: string | null | undefined; isActive?: boolean | null | undefined }) => ({ id: c._id.toString(), name: c.name, accountCode: c.accountCode ?? null, isActive: c.isActive !== false });
-export async function listCategories(companyId: Id, activeOnly = false) { return (await ExpenseCategory.find({ companyId, ...(activeOnly && { isActive: true }) }).sort({ name: 1 }).lean()).map(catDto); }
-export async function createCategory(companyId: Id, b: z.infer<typeof categoryBody>) {
-  try { return catDto((await ExpenseCategory.create({ ...b, companyId })).toObject()); } catch (e) { if ((e as { code?: number }).code === 11000) throw AppError.conflict('Cette catégorie existe déjà'); throw e; }
+const cleanName = (v: string) => v.replace(/\s+/g, ' ').trim();
+export const categoryBody = z.object({ name: z.string().max(200).transform(cleanName).pipe(z.string().min(2, 'Nom requis (2 caractères minimum)').max(80)), accountCode: z.string().trim().max(30).optional(), isActive: z.boolean().optional() }).strict();
+const keyOf = (name: string) => cleanName(name).normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('fr');
+type CatLean = ExpenseCategoryDoc & { _id: Id };
+const catDto = (c: CatLean, used = 0) => ({ id: c._id.toString(), name: c.name, accountCode: c.accountCode ?? null, isActive: c.isActive !== false && !c.archivedAt, archived: !!c.archivedAt, usedCount: used,
+  history: (c.history ?? []).map((h) => ({ action: h.action, detail: h.detail ?? null, userName: h.userName ?? null, at: h.at })) });
+export async function listCategories(companyId: Id, activeOnly = false) {
+  const [found, used] = await Promise.all([ExpenseCategory.find({ companyId, ...(activeOnly && { isActive: true }) }).sort({ name: 1 }).lean(),
+    Expense.aggregate<{ _id: Id; n: number }>([{ $match: { companyId } }, { $group: { _id: '$categoryId', n: { $sum: 1 } } }])]);
+  const counts = new Map(used.map((u) => [String(u._id), u.n]));
+  return found.map((c) => catDto(c as CatLean, counts.get(String(c._id)) ?? 0));
 }
-export async function updateCategory(companyId: Id, id: string, b: z.infer<typeof categoryBody>) {
-  try { const c = await ExpenseCategory.findOneAndUpdate({ _id: id, companyId }, b, { returnDocument: 'after' }).lean(); if (!c) throw AppError.notFound('Catégorie introuvable'); return catDto(c); }
-  catch (e) { if ((e as { code?: number }).code === 11000) throw AppError.conflict('Cette catégorie existe déjà'); throw e; }
+export interface Who { userId: Id; name?: string | undefined }
+const event = (who: Who, action: string, detail?: string) => ({ action, detail, userId: who.userId, userName: who.name, at: new Date() });
+const DUPLICATE = 'Cette catégorie existe déjà';
+async function assertFreeName(companyId: Id, name: string, except?: string) {
+  const key = keyOf(name);
+  const all = await ExpenseCategory.find({ companyId }).select('name archivedAt').lean();
+  const same = all.find((c) => String(c._id) !== except && keyOf(c.name) === key);
+  if (same) throw AppError.conflict(same.archivedAt ? `${DUPLICATE} (archivée : réactivez-la)` : DUPLICATE);
+  return key;
+}
+const duplicate = (e: unknown) => ((e as { code?: number }).code === 11000 ? AppError.conflict(DUPLICATE) : e);
+export async function createCategory(companyId: Id, who: Who, b: z.infer<typeof categoryBody>) {
+  const nameKey = await assertFreeName(companyId, b.name);
+  try { return catDto((await ExpenseCategory.create({ ...b, nameKey, companyId, history: [event(who, 'created', b.name)] })).toObject() as CatLean); } catch (e) { throw duplicate(e); }
+}
+async function ownCategory(companyId: Id, id: string) { const c = await ExpenseCategory.findOne({ _id: id, companyId }); if (!c) throw AppError.notFound('Catégorie introuvable'); return c; }
+export async function updateCategory(companyId: Id, who: Who, id: string, b: z.infer<typeof categoryBody>) {
+  const c = await ownCategory(companyId, id);
+  if (b.name !== c.name) { c.nameKey = await assertFreeName(companyId, b.name, id); c.history.push(event(who, 'renamed', `${c.name} → ${b.name}`) as never); c.name = b.name; }
+  if (b.accountCode !== undefined && b.accountCode !== (c.accountCode ?? '')) { c.history.push(event(who, 'account', b.accountCode) as never); c.accountCode = b.accountCode; }
+  if (b.isActive !== undefined && (b.isActive !== (c.isActive !== false) || (b.isActive && c.archivedAt))) { c.history.push(event(who, b.isActive ? 'activated' : 'deactivated') as never); c.isActive = b.isActive; if (b.isActive) c.archivedAt = undefined; }
+  try { await c.save(); } catch (e) { throw duplicate(e); }
+  return catDto(c.toObject() as CatLean, await Expense.countDocuments({ companyId, categoryId: id }));
+}
+/** Archivage : la catégorie n'est plus proposée à la saisie ; les dépenses passées la gardent. */
+export async function archiveCategory(companyId: Id, who: Who, id: string) {
+  const c = await ownCategory(companyId, id); if (c.archivedAt) throw AppError.conflict('Catégorie déjà archivée');
+  c.archivedAt = new Date(); c.isActive = false; c.history.push(event(who, 'archived') as never); await c.save();
+  return catDto(c.toObject() as CatLean, await Expense.countDocuments({ companyId, categoryId: id }));
 }
 export async function removeCategory(companyId: Id, id: string) {
-  if (await Expense.exists({ companyId, categoryId: id })) throw AppError.conflict('Catégorie utilisée par des dépenses : désactivez-la plutôt');
+  if (await Expense.exists({ companyId, categoryId: id })) throw AppError.conflict('Catégorie utilisée par des dépenses : archivez-la plutôt');
   const r = await ExpenseCategory.deleteOne({ _id: id, companyId }); if (!r.deletedCount) throw AppError.notFound('Catégorie introuvable');
 }
 
@@ -139,17 +171,24 @@ export async function attachmentFile(companyId: Id, id: string, attId: string) {
   return { path: filePath(companyId, 'expenses', a.storedName), name: a.originalName ?? 'justificatif' };
 }
 
-export interface ListFilter { q?: string | undefined; status?: string | undefined; categoryId?: string | undefined; from?: Date | undefined; to?: Date | undefined; page: number; limit: number; sort?: string | undefined }
-const filterOf = (companyId: Id, f: Pick<ListFilter, 'q' | 'status' | 'categoryId' | 'from' | 'to'>) => {
-  const filter: QueryFilter<ExpenseDoc> = { companyId }; if (f.status) filter.status = f.status as never; if (f.categoryId) filter.categoryId = f.categoryId as never; const r = rangeFilter(f.from, f.to); if (r) filter.date = r;
-  if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { beneficiary: rx }, { reference: rx }, { description: rx }]; } return filter;
+export interface ListFilter { q?: string | undefined; status?: string | undefined; categoryId?: string | undefined; from?: Date | undefined; to?: Date | undefined; direct?: boolean | undefined; method?: string | undefined; accountId?: string | undefined; beneficiary?: string | undefined; page: number; limit: number; sort?: string | undefined }
+type Criteria = Omit<ListFilter, 'page' | 'limit' | 'sort'>;
+const filterOf = (companyId: Id, f: Criteria) => {
+  const filter: Record<string, unknown> = { companyId }; if (f.status) filter.status = f.status; if (f.categoryId) filter.categoryId = new Types.ObjectId(f.categoryId); const r = rangeFilter(f.from, f.to); if (r) filter.date = r;
+  if (f.direct !== undefined) filter.direct = f.direct ? true : { $ne: true };
+  if (f.method) filter.method = f.method; if (f.accountId) filter.treasuryAccountId = new Types.ObjectId(f.accountId);
+  if (f.beneficiary) filter.beneficiary = new RegExp(escapeRegex(f.beneficiary), 'i');
+  if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { beneficiary: rx }, { reference: rx }, { description: rx }, { categoryName: rx }]; } return filter as QueryFilter<ExpenseDoc>;
 };
 export async function list(companyId: Id, f: ListFilter) {
   const filter = filterOf(companyId, f);
-  const [items, total] = await Promise.all([Expense.find(filter).sort(buildSort(f.sort, ['number', 'date', 'amountMinor', 'createdAt'], { date: -1, _id: -1 })).skip((f.page - 1) * f.limit).limit(f.limit).lean(), Expense.countDocuments(filter)]);
-  return { items: items.map((e) => toDto(e as Lean)), total, page: f.page, limit: f.limit };
+  const [items, total, sums] = await Promise.all([Expense.find(filter).sort(buildSort(f.sort, ['number', 'date', 'amountMinor', 'createdAt'], { date: -1, _id: -1 })).skip((f.page - 1) * f.limit).limit(f.limit).lean(), Expense.countDocuments(filter),
+    Expense.aggregate<{ _id: string; count: number; amount: number }>([{ $match: filter as never }, { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amountMinor' } } }])]);
+  // Total sur tout le résultat filtré : seules les dépenses validées ont été payées
+  const paid = sums.find((x) => x._id === 'validated');
+  return { items: items.map((e) => toDto(e as Lean)), total, page: f.page, limit: f.limit, totals: { count: paid?.count ?? 0, amountMinor: paid?.amount ?? 0, excludedCount: total - (paid?.count ?? 0) } };
 }
-export async function listAll(companyId: Id, f: Omit<ListFilter, 'page' | 'limit'>) { return (await Expense.find(filterOf(companyId, f)).sort({ date: 1, _id: 1 }).limit(20000).lean()).map((e) => toDto(e as Lean)); }
+export async function listAll(companyId: Id, f: Criteria) { return (await Expense.find(filterOf(companyId, f)).sort({ date: 1, _id: 1 }).limit(20000).lean()).map((e) => toDto(e as Lean)); }
 /** Synthèse des dépenses VALIDÉES par catégorie et par mois. */
 export async function summary(companyId: Id, f: { from?: Date | undefined; to?: Date | undefined }) {
   const match: Record<string, unknown> = { companyId, status: 'validated' }; const r = rangeFilter(f.from, f.to); if (r) match.date = r;

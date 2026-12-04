@@ -123,8 +123,12 @@ export type SupplierPaymentDoc = InferSchemaType<typeof supplierPaymentSchema>;
 export const SupplierPayment = model('SupplierPayment', supplierPaymentSchema);
 
 // ---- Dépenses ----
-const expenseCategorySchema = new Schema({ companyId: company, name: { type: String, required: true, trim: true }, accountCode: { type: String, trim: true }, isActive: { type: Boolean, default: true } }, { timestamps: true });
+const expenseCategorySchema = new Schema({ companyId: company, name: { type: String, required: true, trim: true }, accountCode: { type: String, trim: true }, isActive: { type: Boolean, default: true },
+  /** Nom sans casse, accents ni espaces superflus : unicité par société (absent des catégories antérieures, contrôlées à l'écriture). */
+  nameKey: String, archivedAt: Date,
+  history: [new Schema({ action: String, detail: String, userId: oid('User'), userName: String, at: Date }, { _id: false })] }, { timestamps: true });
 expenseCategorySchema.index({ companyId: 1, name: 1 }, { unique: true });
+expenseCategorySchema.index({ companyId: 1, nameKey: 1 }, { unique: true, partialFilterExpression: { nameKey: { $type: 'string' } } });
 export type ExpenseCategoryDoc = InferSchemaType<typeof expenseCategorySchema>;
 export const ExpenseCategory = model('ExpenseCategory', expenseCategorySchema);
 

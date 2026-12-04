@@ -94,9 +94,22 @@ export async function list(companyId: Id, f: ReceiptFilter) {
   }
   if (f.available) { filter.status = 'active' as never; and.push({ $expr: { $gt: ['$amountMinor', ALLOCATED_EXPR] } }); }
   if (and.length) filter.$and = and as never;
-  const [items, count] = await Promise.all([Payment.find(filter).sort(f.chequeStatus ? { 'cheque.dueDate': 1, _id: 1 } : { paidAt: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), Payment.countDocuments(filter)]);
+  const [items, count, totals] = await Promise.all([Payment.find(filter).sort(f.chequeStatus ? { 'cheque.dueDate': 1, _id: 1 } : { paidAt: -1, _id: -1 }).skip((f.page - 1) * f.limit).limit(f.limit).lean(), Payment.countDocuments(filter), totalsOf({ ...filter, companyId })]);
   const names = await namesFor(companyId, items as Lean[]);
-  return { items: items.map((p) => dto(p as Lean, names, f.invoiceId)), total: count, page: f.page, limit: f.limit };
+  return { items: items.map((p) => dto(p as Lean, names, f.invoiceId)), total: count, page: f.page, limit: f.limit, totals };
+}
+/**
+ * Totaux de TOUT le résultat filtré (pas seulement la page). Seuls les encaissements actifs comptent ; les annulés et rejetés
+ * sont indiqués à part. Un chèque non encaissé est reçu mais pas encore sur le compte.
+ */
+async function totalsOf(match: QueryFilter<PaymentDoc>) {
+  const active = { $eq: [{ $ifNull: ['$status', 'active'] }, 'active'] };
+  const waiting = { $and: [active, { $ne: [{ $ifNull: ['$cheque.number', null] }, null] }, { $ne: ['$cheque.status', 'cashed'] }] };
+  const when = (cond: object, value: unknown) => ({ $sum: { $cond: [cond, value, 0] } });
+  const [s] = await Payment.aggregate<{ count: number; amount: number; allocated: number; pending: number; excludedCount: number; excluded: number }>([{ $match: match as never },
+    { $group: { _id: null, count: when(active, 1), amount: when(active, '$amountMinor'), allocated: when(active, ALLOCATED_EXPR), pending: when(waiting, '$amountMinor'), excludedCount: when({ $not: [active] }, 1), excluded: when({ $not: [active] }, '$amountMinor') } }]);
+  const amount = s?.amount ?? 0;
+  return { count: s?.count ?? 0, amountMinor: amount, allocatedMinor: s?.allocated ?? 0, availableMinor: amount - (s?.allocated ?? 0), pendingChequesMinor: s?.pending ?? 0, cashedMinor: amount - (s?.pending ?? 0), excludedCount: s?.excludedCount ?? 0, excludedMinor: s?.excluded ?? 0 };
 }
 
 const openOf = (i: { totals: { totalPayableMinor?: number | null | undefined }; paidMinor?: number | null | undefined; creditedMinor?: number | null | undefined }) =>
@@ -236,22 +249,64 @@ export async function allocate(companyId: Id, userId: Id, id: string, b: z.infer
     materialize(p);
     const total = b.allocations.reduce((s, a) => s + a.amountMinor, 0); const available = availableOf(p.toObject() as Lean);
     if (total > available) throw new AppError(409, `Encaissement ${p.number ?? 'sélectionné'} : montant supérieur au disponible (${available})`, 'AVAILABLE_EXCEEDED', { availableMinor: available });
-    const name = await userName(userId, session); const added: (ReceiptLine & { paidBefore: number })[] = [];
-    for (const a of b.allocations) {
-      const x = await payable(companyId, p.customerId, a.invoiceId, a.amountMinor, session);
-      added.push({ _id: new Types.ObjectId(), invoiceId: x.inv._id, number: x.inv.number ?? undefined, amountMinor: a.amountMinor, schedule: x.schedule, initial: false, date, status: 'active', userName: name, paidBefore: x.inv.paidMinor ?? 0 });
-    }
-    for (const { paidBefore: _, ...l } of added) p.applications.push({ ...l, userId } as never);
-    // Verrou optimiste : deux affectations simultanées du même disponible ne passent pas toutes les deux
-    p.increment(); await p.save({ session });
-    for (const l of added) {
-      await settle(companyId, l, 1, session, l.paidBefore);
-      await emitDomainEvent('customerAllocation.applied', { companyId, documentId: l._id, session, userId, documentNumber: p.number ?? undefined, payload: { paymentId: String(p._id) } });
-    }
-    await Customer.updateOne({ _id: p.customerId, companyId }, { $inc: { balanceMinor: -total } }, { session });
+    await apply(companyId, userId, p, b.allocations, date, session);
     return p._id as Id;
   });
   return { ...(await get(companyId, id)), replayed: r.replayed };
+}
+/** Affectation d'un encaissement actif (contrôles déjà faits sur son disponible), dans la transaction de l'appelant. */
+async function apply(companyId: Id, userId: Id, p: Doc, allocations: { invoiceId: string; amountMinor: number }[], date: Date, session: ClientSession) {
+  const name = await userName(userId, session); const added: (ReceiptLine & { paidBefore: number })[] = [];
+  for (const a of allocations) {
+    const x = await payable(companyId, p.customerId, a.invoiceId, a.amountMinor, session);
+    added.push({ _id: new Types.ObjectId(), invoiceId: x.inv._id, number: x.inv.number ?? undefined, amountMinor: a.amountMinor, schedule: x.schedule, initial: false, date, status: 'active', userName: name, paidBefore: x.inv.paidMinor ?? 0 });
+  }
+  for (const { paidBefore: _, ...l } of added) p.applications.push({ ...l, userId } as never);
+  // Verrou optimiste : deux affectations simultanées du même disponible ne passent pas toutes les deux
+  p.increment(); await p.save({ session });
+  for (const l of added) {
+    await settle(companyId, l, 1, session, l.paidBefore);
+    await emitDomainEvent('customerAllocation.applied', { companyId, documentId: l._id, session, userId, documentNumber: p.number ?? undefined, payload: { paymentId: String(p._id) } });
+  }
+  await Customer.updateOne({ _id: p.customerId, companyId }, { $inc: { balanceMinor: -added.reduce((s, l) => s + l.amountMinor, 0) } }, { session });
+}
+
+/** Facture à régler et encaissements du même client ayant encore du disponible. */
+export async function invoiceAllocationTarget(companyId: Id, invoiceId: string) {
+  const inv = (await Invoice.findOne({ _id: invoiceId, companyId }).lean()) as Inv | null;
+  if (!inv) throw AppError.notFound('Facture introuvable');
+  if (inv.status !== 'validated' || inv.type !== 'invoice') throw AppError.conflict('Les encaissements ne concernent que les factures validées');
+  const found = (await Payment.find({ companyId, customerId: inv.customerId, status: 'active', $expr: { $gt: ['$amountMinor', ALLOCATED_EXPR] } } as never).sort({ paidAt: 1, _id: 1 }).limit(200).lean()) as unknown as Lean[];
+  const customer = await Customer.findOne({ _id: inv.customerId, companyId }).select('name').lean();
+  const names = await namesFor(companyId, found);
+  const receipts = found.map((p) => dto(p, names));
+  return {
+    invoice: { id: String(inv._id), number: inv.number ?? null, issueDate: inv.issueDate, totalMinor: inv.totals.totalPayableMinor ?? 0, paidMinor: inv.paidMinor ?? 0, creditedMinor: inv.creditedMinor ?? 0, settledMinor: (inv.paidMinor ?? 0) + (inv.creditedMinor ?? 0), openMinor: openOf(inv), paymentStatus: inv.paymentStatus },
+    customerId: String(inv.customerId), customerName: customer?.name ?? null, availableMinor: receipts.reduce((s, r) => s + r.availableMinor, 0), receipts,
+  };
+}
+export const invoiceAllocationBody = z.object({ invoiceId: objectId, sources: z.array(z.object({ receiptId: objectId, amountMinor: money }).strict()).min(1).max(50), date: dateZ.optional() }).strict();
+/** Affecte le disponible d'un ou plusieurs encaissements à UNE facture, en une seule transaction. Aucun mouvement de trésorerie. */
+export async function allocateToInvoice(companyId: Id, userId: Id, b: z.infer<typeof invoiceAllocationBody>, idem?: Idem) {
+  const date = past(b.date, 'Date d’affectation'); await ensureFinanceCounters(companyId);
+  if (new Set(b.sources.map((s) => s.receiptId)).size !== b.sources.length) throw AppError.badRequest('Un encaissement ne peut apparaître qu’une fois');
+  const r = await once(companyId, `invoice-allocate:${b.invoiceId}`, idem, async (session) => {
+    const inv = (await Invoice.findOne({ _id: b.invoiceId, companyId }).session(session).lean()) as Inv | null;
+    if (!inv) throw AppError.notFound('Facture introuvable');
+    const total = b.sources.reduce((s, x) => s + x.amountMinor, 0);
+    if (inv.status === 'validated' && total > openOf(inv)) throw new AppError(409, `Montant supérieur au reste à payer (${openOf(inv)})`, 'AMOUNT_EXCEEDED', { openMinor: openOf(inv) });
+    for (const s of b.sources) {
+      const p = await own(companyId, s.receiptId, session);
+      if (p.status !== 'active') throw AppError.conflict(`Encaissement ${p.number ?? ''} annulé ou rejeté : rien n’est disponible`);
+      if (String(p.customerId) !== String(inv.customerId)) throw new AppError(409, `L’encaissement ${p.number ?? ''} appartient à un autre client`, 'PARTY_MISMATCH');
+      materialize(p);
+      const available = availableOf(p.toObject() as Lean);
+      if (s.amountMinor > available) throw new AppError(409, `Encaissement ${p.number ?? 'sélectionné'} : montant supérieur au disponible (${available})`, 'AVAILABLE_EXCEEDED', { availableMinor: available });
+      await apply(companyId, userId, p, [{ invoiceId: b.invoiceId, amountMinor: s.amountMinor }], date, session);
+    }
+    return inv._id;
+  });
+  return { ...(await invoiceAllocationTarget(companyId, b.invoiceId)), replayed: r.replayed };
 }
 
 /** Annule une affectation : la facture se rouvre, le montant redevient disponible. Aucun mouvement de trésorerie. */

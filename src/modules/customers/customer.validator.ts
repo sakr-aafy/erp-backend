@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CUSTOMER_DOC_TYPES, ACTIVITY_KINDS, CUSTOMER_PAYMENT_METHODS, CUSTOMER_STATUSES, CUSTOMER_TYPES } from '../../models/customer.model.js';
 import { boolQuery, exportFormat, objectId, paginationQuery } from '../../utils/pagination.js';
 import { contactZ, minorInt, partyFields } from '../parties/party.shared.js';
+import { LEDGER_TYPES } from './customer.account.js';
 
 const blank = <T extends z.ZodType>(s: T) => z.union([s, z.literal('').transform(() => undefined)]);
 /** URL http(s) uniquement (aucun javascript:, data:…), 300 caractères max. */
@@ -72,3 +73,6 @@ export const paymentsQuery = paginationQuery.pick({ page: true, limit: true });
 export const summaryQuery = z.object({}).strict();
 export const activitiesQuery = paginationQuery.pick({ page: true, limit: true }).extend({ kind: z.string().trim().max(30).optional() });
 export const statementQuery = z.object({ format: exportFormat }).strict();
+const ledgerFields = { from: z.coerce.date().optional(), to: z.coerce.date().optional(), type: z.enum(LEDGER_TYPES).optional(), q: z.string().trim().max(100).optional() };
+export const ledgerQuery = z.object(ledgerFields).strict();
+export const ledgerExportQuery = z.object({ ...ledgerFields, format: exportFormat }).strict();
