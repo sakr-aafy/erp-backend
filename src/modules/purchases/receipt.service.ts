@@ -13,13 +13,12 @@ import { startOfDay } from '../../services/fiscal.service.js';
 import { once, type Idem } from '../../services/idempotency.js';
 import { minorInt } from '../parties/party.shared.js';
 import { resolveAddress, type AddressSnapshot } from '../parties/delivery-address.js';
-import { resolveRate } from '../imports/import.service.js';
 import { rangeFilter } from '../sales/document.http.js';
 import { BILLING_STATE_LABEL, weightedProgress } from '../sales/tracking.js';
 import { addressesDto, receivingSnapshot } from './purchase.addresses.js';
 import { assertQuantities, carriedOver } from '../products/units.js';
 import { supplierCurrency } from './purchase.builder.js';
-import { currencies, portion, toBase, type Currencies } from './purchase.money.js';
+import { currencies, portion, toBase, documentRate } from './purchase.money.js';
 import { EPS, Ledger, orderOpen, round3 } from './purchase.links.js';
 import { classificationBody, classificationDto, classify, importWarnings, refKey } from './purchase.common.js';
 import { ImportFile } from '../../models/logistics.model.js';
@@ -59,14 +58,6 @@ export const toDto = (r: Lean) => ({ ...addressesDto(r), id: r._id.toString(), n
 
 interface Built { orderLineId?: Id | undefined; invoiceId?: Id | undefined; invoiceLineId?: Id | undefined; productId: Id; designation: string; quantity: number; expectedQty?: number | undefined; rejectedQty: number; damagedQty: number; missingQty: number; reason?: string | undefined; serials: string[]; unitPriceMinor?: number | undefined; unitCostMinor: number; valueMinor: number;
   valuation?: { status: 'provisional' | 'final'; basis: 'invoice' | 'order' | 'manual'; currency: string; rate: number; unitPriceMinor: number } | undefined; invoicedQty: number; invoicedValueMinor: number }
-
-/** Taux d'une valorisation provisoire : saisi, sinon dernier taux enregistré à la date de réception (jamais le taux estimatif). */
-async function provisionalRate(companyId: Id, c: Currencies, currency: string, typed: number | undefined, date: Date, session: ClientSession) {
-  if (currency === c.base) return 1;
-  if (typed) return Math.round(typed * 1e6) / 1e6;
-  try { return (await resolveRate(companyId, currency, date, session)).rate; }
-  catch (e) { if (e instanceof AppError) throw new AppError(422, `Saisissez le taux de change ${currency} → ${c.base} de la valorisation provisoire`, 'EXCHANGE_RATE_REQUIRED'); throw e; }
-}
 
 /** Contrôles et valorisation d'une réception à partir de ses sources (commande, facture ou aucune). */
 async function prepare(companyId: Id, b: Body, session: ClientSession, current?: Lean) {
@@ -127,7 +118,7 @@ async function prepare(companyId: Id, b: Body, session: ClientSession, current?:
         if (!l.unitPriceMinor) throw new AppError(422, `« ${name} » : sans commande ni facture, saisissez le prix unitaire servant à la valorisation provisoire`, 'PROVISIONAL_PRICE_REQUIRED');
         unit = l.unitPriceMinor; amount = Math.round(unit * l.quantity);
       }
-      const rate = await provisionalRate(companyId, c, cur, b.exchangeRate ?? (current?.currency === cur ? current.exchangeRate ?? undefined : undefined), date, session);
+      const rate = cur === c.base ? 1 : await documentRate(companyId, c, cur, b.exchangeRate ?? (current?.currency === cur && +startOfDay(current.receiptDate) === +date ? current.exchangeRate ?? undefined : undefined), date, session);
       value = toBase(c, amount, cur, rate); valuation = { status: 'provisional', basis: ol ? 'order' : 'manual', currency: cur, rate, unitPriceMinor: unit };
     }
     lines.push({ orderLineId: ol ? (ol as { _id: Id })._id : undefined, invoiceId: il ? inv!._id : undefined, invoiceLineId: il ? (il as unknown as { _id: Id })._id : undefined, productId: p._id, designation: name,
@@ -227,7 +218,7 @@ export async function validate(companyId: Id, userId: Id, id: string) {
           if (!l.invoiceLineId) {
             const cur = order.currency ?? c.base;
             const ol = order.lines.find((x) => String((x as unknown as { _id: Id })._id) === String(l.orderLineId))!;
-            const rate = await provisionalRate(companyId, c, cur, l.valuation?.currency === cur ? l.valuation.rate ?? undefined : r.currency === cur ? r.exchangeRate ?? undefined : undefined, r.receiptDate, session);
+            const rate = cur === c.base ? 1 : await documentRate(companyId, c, cur, l.valuation?.currency === cur ? l.valuation.rate ?? undefined : r.currency === cur ? r.exchangeRate ?? undefined : undefined, r.receiptDate, session);
             l.valueMinor = toBase(c, orderValueMinor!, cur, rate); l.unitCostMinor = Math.round(l.valueMinor / l.quantity);
             l.set('valuation', { status: 'provisional', basis: 'order', currency: cur, rate, unitPriceMinor: ol.unitPriceMinor });
           }

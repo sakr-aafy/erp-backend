@@ -6,6 +6,7 @@ import type { ClientSession, Types } from 'mongoose';
 import { Setting } from '../../models/setting.model.js';
 import { AppError } from '../../utils/errors.js';
 import { toBaseMinor } from '../imports/import.calc.js';
+import { resolveRate } from '../imports/import.service.js';
 
 type Id = Types.ObjectId;
 export interface Currencies { base: string; decimals: (code: string) => number; assert: (code: string) => void }
@@ -24,6 +25,18 @@ export function rateFor(c: Currencies, currency: string, rate: number | null | u
   if (currency === c.base) { if (rate !== undefined && rate !== null && rate !== 1) throw AppError.badRequest(`Aucun taux de change pour un montant en ${c.base}`); return 1; }
   if (!rate || !(rate > 0)) throw new AppError(422, `Saisissez le taux de change ${currency} → ${c.base} ${label}`, 'EXCHANGE_RATE_REQUIRED');
   return Math.round(rate * 1e6) / 1e6;
+}
+/**
+ * Taux d'un document d'achat (réception, facture) : jamais saisi à l'écran, seul le paiement porte un taux saisi. Sans taux fourni,
+ * dernier taux de la page « Taux de change » à la date du document ; 1 pour la devise de base.
+ */
+export async function documentRate(companyId: Id, c: Currencies, currency: string, given: number | null | undefined, date: Date, session?: ClientSession): Promise<number> {
+  if (currency === c.base || given) return rateFor(c, currency, given, '');
+  try { return rateFor(c, currency, (await resolveRate(companyId, currency, date, session)).rate, ''); }
+  catch (e) {
+    if (!(e instanceof AppError)) throw e;
+    throw new AppError(422, `Aucun taux ${currency} → ${c.base} enregistré au ${date.toISOString().slice(0, 10).split('-').reverse().join('/')} ou avant : ajoutez-le dans Achats › Taux de change`, 'EXCHANGE_RATE_REQUIRED');
+  }
 }
 export const toBase = (c: Currencies, amountMinor: number, currency: string, rate: number): number => (currency === c.base ? amountMinor : toBaseMinor(amountMinor, rate, c.decimals(currency), c.decimals(c.base)));
 /** amount × num / den, arrondi au plus proche, sur des entiers (montants positifs). */

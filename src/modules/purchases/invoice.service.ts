@@ -16,7 +16,7 @@ import { once, type Idem } from '../../services/idempotency.js';
 import { rangeFilter } from '../sales/document.http.js';
 import { buildPurchaseLines, documentCurrency, loadSupplier, purchaseLineBody } from './purchase.builder.js';
 import { carriedOver } from '../products/units.js';
-import { baseTtcOf, currencies, openBaseOf, openOf, rateFor, settledBaseOf, toBase } from './purchase.money.js';
+import { baseTtcOf, currencies, openBaseOf, openOf, rateFor, settledBaseOf, toBase, documentRate } from './purchase.money.js';
 import { EPS, Ledger, round3 } from './purchase.links.js';
 import { classificationBody, classificationDto, classify, importWarnings, refKey } from './purchase.common.js';
 
@@ -155,7 +155,7 @@ export async function validate(companyId: Id, userId: Id, id: string, b: { excha
     const inv = await PurchaseInvoice.findOne({ _id: id, companyId }).session(session); if (!inv) throw AppError.notFound('Facture d’achat introuvable');
     if (inv.status !== 'draft') throw AppError.conflict('Facture déjà validée');
     const c = await currencies(companyId, session); const currency = inv.currency ?? c.base;
-    const rate = rateFor(c, currency, b.exchangeRate ?? (currency === c.base ? undefined : inv.exchangeRate), 'comptable de la facture');
+    const rate = await documentRate(companyId, c, currency, b.exchangeRate ?? (currency === c.base ? undefined : inv.exchangeRate), startOfDay(inv.invoiceDate), session);
     // Valeur comptable initiale en devise de base : fixée ici, jamais recalculée par les paiements
     const ttcBase = toBase(c, inv.totals.totalTtcMinor ?? 0, currency, rate);
     const vatBase = (inv.totals.vatGroups ?? []).reduce((s, g) => s + toBase(c, g.vatMinor ?? 0, currency, rate), 0);

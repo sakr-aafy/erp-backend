@@ -4,7 +4,7 @@ import request from 'supertest';
 import { app, authed, binaryParser, login, makeUser, pdfText, PWD, setupDb, teardownDb } from './helpers.js';
 import { logisticsCompany, type LCtx } from './sales.helpers.js';
 import { Supplier } from '../src/models/supplier.model.js';
-import { StockMovement, PurchaseOrder } from '../src/models/logistics.model.js';
+import { StockMovement, PurchaseOrder, ExchangeRate } from '../src/models/logistics.model.js';
 import { migrateSupplierCurrency } from '../src/modules/migrations/supplier-currency.migration.js';
 
 type Any = Record<string, any>;
@@ -124,5 +124,30 @@ describe('PDF, droits et sociétés', () => {
     for (const path of [`/purchase-orders/${o.id}/pdf`, `/goods-receipts/${r.id}/pdf`, `/purchase-orders/${o.id}/tracking`]) expect((await pdf(path, B.token)).status).toBe(404);
     await makeUser(A.companyId, 'sans@ac.test', ['products:view']); const none = (await login('sans@ac.test', PWD)).token;
     expect((await pdf(`/purchase-orders/${o.id}/pdf`, none)).status).toBe(403); expect((await request(app).post('/api/v1/purchase-orders/preview').set(authed(none)).send({ lines: [{ productId: p, quantity: 1 }] })).status).toBe(403);
+  });
+});
+
+describe('taux de change : saisi seulement au paiement', () => {
+  const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+  it('commande, réception et facture en euros sans taux : dernier taux de la page « Taux de change » à la date du document', async () => {
+    await ExchangeRate.deleteMany({ companyId: A.companyId });
+    const s = await supplier({ isForeign: true, currency: 'EUR', name: 'Taux Export' }); const p = await product();
+    const o = await confirmed(s, [{ productId: p, quantity: 10, unitPriceMinor: 10_000 }]); expect(o.exchangeRate).toBeNull();
+    const body = (date: string) => ({ purchaseOrderId: o.id, warehouseId: A.w1, receiptDate: date, lines: [{ orderLineId: o.lines[0].id, quantity: 2 }] });
+    const line = { productId: p, quantity: 1, unitPriceMinor: 10_000, vatCode: 'EXO' };
+    const inv = ok(await A.j.post('/purchase-invoices', { supplierId: s, supplierInvoiceNumber: 'TX-1', lines: [line] }), 201); expect(inv.exchangeRate).toBeNull();
+    // Tableau vide : le message dit où ajouter le taux, rien n'est inventé (le taux estimatif n'est pas utilisé)
+    const none = await A.j.post('/goods-receipts', body(day(0))); refused(none, 'EXCHANGE_RATE_REQUIRED', 422); expect(none.body.error.message).toContain('Taux de change');
+    refused(await A.j.post(`/purchase-invoices/${inv.id}/validate`), 'EXCHANGE_RATE_REQUIRED', 422);
+    for (const [date, rate] of [[day(-10), 3.2], [day(-1), 3.4]] as const) ok(await A.j.post('/exchange-rates', { currency: 'EUR', date, rate }), 201);
+    const draft = ok(await A.j.post('/goods-receipts', body(day(-5))), 201); expect(draft.lines[0].valuation.rate).toBe(3.2);
+    expect(ok(await A.j.put(`/goods-receipts/${draft.id}`, body(day(0)))).lines[0].valuation.rate).toBe(3.4);
+    const r = ok(await A.j.post(`/goods-receipts/${draft.id}/validate`)); expect(r.lines[0]).toMatchObject({ valueMinor: 680_000, valuation: { status: 'provisional', rate: 3.4 } });
+    const done = ok(await A.j.post(`/purchase-invoices/${inv.id}/validate`)); expect(done).toMatchObject({ exchangeRate: 3.4, base: { totalTtcMinor: 340_000 } });
+    // Au paiement le taux reste saisi ; l'écart avec le taux du tableau est constaté
+    const cash = ok(await A.j.post('/treasury/accounts', { code: 'TXC', name: 'Caisse taux', type: 'cash', openingBalanceMinor: 10_000_000 }), 201).id;
+    const payment = { supplierId: s, treasuryAccountId: cash, method: 'cash', allocations: [{ purchaseInvoiceId: inv.id, amountMinor: 10_000 }] };
+    refused(await A.j.post('/supplier-payments', payment), 'EXCHANGE_RATE_REQUIRED', 422);
+    expect(ok(await A.j.post('/supplier-payments', { ...payment, exchangeRate: 3.45 }), 201)).toMatchObject({ exchangeRate: 3.45, amountMinor: 345_000, fxMinor: 5_000 });
   });
 });
