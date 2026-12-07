@@ -14,6 +14,7 @@ import { progressOfOrder, serviceProducts, trackingOf } from './order.tracking.j
 import { currencies, rateFor } from './purchase.money.js';
 import { addressesDto, orderAddresses } from './purchase.addresses.js';
 import { classificationBody, classificationDto, classify } from './purchase.common.js';
+import { EPS, round3 } from './purchase.links.js';
 
 type Id = Types.ObjectId; type Lean = PurchaseOrderDoc & { _id: Id; createdAt?: Date };
 export const orderBody = z.object({ supplierAddressId: objectId.nullable().optional(), receivingWarehouseId: objectId.nullable().optional(), supplierId: objectId, orderDate: z.coerce.date().optional(), expectedDate: z.coerce.date().optional(), lines: z.array(purchaseLineBody).min(1).max(300), notes: z.string().trim().max(2000).optional(),
@@ -51,6 +52,21 @@ export async function list(companyId: Id, f: { q?: string | undefined; status?: 
   const [items, total] = await Promise.all([PurchaseOrder.find(filter).sort(buildSort(f.sort, ['number', 'orderDate', 'createdAt'], { orderDate: -1, _id: -1 })).skip((f.page - 1) * f.limit).limit(f.limit).lean(), PurchaseOrder.countDocuments(filter)]);
   const services = await serviceProducts(companyId, items as unknown as Lean[]);
   return { items: items.map((o) => ({ ...toDto({ ...o, lines: [] } as unknown as Lean), lines: undefined, ...progressOfOrder(o as unknown as Lean, services) })), total, page: f.page, limit: f.limit };
+}
+/** Commandes confirmées dont des quantités de biens restent à réceptionner (services exclus) : base de « Réception depuis des commandes ». */
+export async function receivable(companyId: Id, f: { q?: string | undefined; supplierId?: string | undefined }) {
+  const filter: QueryFilter<PurchaseOrderDoc> = { companyId, status: { $in: ['confirmed', 'partially_received'] } } as QueryFilter<PurchaseOrderDoc>;
+  if (f.supplierId) filter.supplierId = f.supplierId as never;
+  if (f.q) { const rx = new RegExp(escapeRegex(f.q), 'i'); filter.$or = [{ number: rx }, { 'supplier.name': rx }]; }
+  const orders = await PurchaseOrder.find(filter).sort({ orderDate: -1, _id: -1 }).limit(300).lean();
+  const services = await serviceProducts(companyId, orders as unknown as Lean[]);
+  const items = orders.map((o) => {
+    const lines = o.lines.filter((l) => l.productId && !services.has(String(l.productId))).map((l) => ({ lineId: String((l as { _id: Id })._id), reference: l.reference ?? null, designation: l.designation, unit: l.unit ?? null, ordered: l.quantity, received: round3(l.receivedQty ?? 0), remaining: Math.max(0, round3(l.quantity - (l.receivedQty ?? 0))) }));
+    const open = lines.filter((l) => l.remaining > EPS); const sum = (k: 'ordered' | 'received' | 'remaining') => round3(lines.reduce((t, l) => t + l[k], 0));
+    return { id: o._id.toString(), number: o.number, supplierId: o.supplierId.toString(), supplierName: o.supplier?.name ?? '', orderDate: o.orderDate, purchaseType: o.purchaseType ?? null, currency: o.currency ?? null, importDossierId: o.importDossierId?.toString() ?? null,
+      orderedQty: sum('ordered'), receivedQty: sum('received'), remainingQty: sum('remaining'), receptionLabel: progressOfOrder(o as unknown as Lean, services).reception.label, lines: open };
+  }).filter((o) => o.lines.length);
+  return { items };
 }
 export async function getOwn(companyId: Id, id: string, session?: ClientSession) { const o = await PurchaseOrder.findOne({ _id: id, companyId }).session(session ?? null).lean(); if (!o) throw AppError.notFound('Commande introuvable'); return o as Lean; }
 export const get = async (c: Id, id: string) => toDto(await getOwn(c, id));

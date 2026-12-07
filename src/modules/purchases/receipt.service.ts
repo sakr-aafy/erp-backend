@@ -170,6 +170,30 @@ export async function create(companyId: Id, userId: Id, b: Body, idem?: Idem) {
   const saved = await getOwn(companyId, r.id.toString());
   return { ...toDto(saved), replayed: r.replayed, warnings: await importWarnings(companyId, saved.supplierId, saved.lines.map((l) => l.productId), saved.importDossierId) };
 }
+/** Réception depuis des commandes : un brouillon par commande (la référence du BL fournisseur se saisit sur chaque réception : un même BL ne peut être réceptionné qu'une fois) (une réception n'a qu'une commande source), créés ensemble ou pas du tout. */
+export const fromOrdersBody = z.object({
+  warehouseId: objectId, receiptDate: z.coerce.date().optional(), notes: z.string().trim().max(1000).optional(),
+  orders: z.array(z.object({ orderId: objectId, lines: z.array(z.object({ orderLineId: objectId, quantity: qtyZ.refine((q) => q > 0, 'Quantité positive requise') }).strict()).min(1).max(300) }).strict()).min(1).max(20),
+}).strict();
+export async function createFromOrders(companyId: Id, userId: Id, b: z.infer<typeof fromOrdersBody>) {
+  const wanted = b.orders.map((o) => o.orderId);
+  if (new Set(wanted).size !== wanted.length) throw AppError.badRequest('Une commande ne peut être choisie qu’une fois');
+  const date = startOfDay(b.receiptDate ?? new Date()); await ensureCounter(companyId, 'goodsReceipt', date);
+  const ids = await withTransaction(async (session) => {
+    const orders = await PurchaseOrder.find({ _id: { $in: wanted }, companyId }).session(session).lean();
+    if (orders.length !== wanted.length) throw AppError.badRequest('Commande introuvable');
+    const profile = (o: (typeof orders)[number]) => [String(o.supplierId), o.currency ?? '', o.purchaseType ?? '', String(o.importDossierId ?? '')].join('|');
+    if (new Set(orders.map(profile)).size > 1) throw new AppError(409, 'Commandes incompatibles : fournisseur, devise, type d’achat ou dossier d’importation différents', 'INCOMPATIBLE_ORDERS');
+    const created: Id[] = [];
+    for (const o of b.orders) {
+      const body: Body = { purchaseOrderId: o.orderId, warehouseId: b.warehouseId, ...(b.receiptDate && { receiptDate: b.receiptDate }), ...(b.notes && { notes: b.notes }), lines: o.lines.map((l) => ({ orderLineId: l.orderLineId, quantity: l.quantity, expectedQty: l.quantity })) };
+      const { data } = await prepare(companyId, body, session); const number = await nextDocumentNumber(companyId, 'goodsReceipt', session, date);
+      const [doc] = await GoodsReceipt.create([{ ...data, companyId, number, createdBy: userId }] as never[], { session }); created.push(doc!._id as Id);
+    }
+    return created;
+  });
+  return { items: await Promise.all(ids.map(async (id) => toDto(await getOwn(companyId, id.toString())))) };
+}
 export async function update(companyId: Id, id: string, b: Body) {
   return withTransaction(async (session) => {
     const cur = await getOwn(companyId, id, session); if (cur.status !== 'draft') throw AppError.conflict('Réception validée : non modifiable'); if (cur.importFileId) throw AppError.conflict('Réception d’importation : gérée par le dossier');
