@@ -9,7 +9,7 @@ const money = (key: string, label: string) => ({ key, label, type: 'money' as co
 const qty = (key: string, label: string) => ({ key, label, type: 'qty' as const });
 const PAY_LABEL: Record<string, string> = { unpaid: 'Non réglée', partial: 'Partiellement réglée', paid: 'Réglée' };
 const ORDER_LABEL: Record<string, string> = { draft: 'Brouillon', confirmed: 'Confirmée', partially_received: 'Partiellement reçue', received: 'Reçue', cancelled: 'Annulée' };
-const CHARGE_LABEL: Record<string, string> = { freight: 'Fret', customs_duty: 'Droits de douane', customs_fees: 'Frais de douane', transit: 'Transit', insurance: 'Assurance', other: 'Autres' };
+const CHARGE_LABEL: Record<string, string> = { freight: 'Fret', customs_duty: 'Droits de douane', customs_fees: 'Frais de douane', storage: 'Magasinage', transit: 'Transit', insurance: 'Assurance', other: 'Autres' };
 const IMPORT_LABEL: Record<string, string> = { draft: 'Brouillon', ordered: 'Commandé', shipped: 'Expédié', customs: 'En douane', arrived: 'Arrivé', closed: 'Clôturé', integrated: 'Intégré', finalized: 'Coût finalisé', cancelled: 'Annulé' };
 
 const piMatch = (c: { companyId: import('mongoose').Types.ObjectId; f: import('./report.types.js').Filters }) => {

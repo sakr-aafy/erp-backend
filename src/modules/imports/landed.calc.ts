@@ -10,9 +10,9 @@
  */
 import { allocateProportional } from '../../services/calculation.service.js';
 
-export const FEE_CATEGORIES = ['freight', 'insurance', 'port', 'handling', 'transit', 'customs_duty', 'customs_fees', 'tax', 'vat', 'forwarder', 'local_transport', 'other'] as const;
+export const FEE_CATEGORIES = ['freight', 'insurance', 'port', 'handling', 'transit', 'customs_duty', 'customs_fees', 'tax', 'vat', 'forwarder', 'local_transport', 'storage', 'other'] as const;
 export type FeeCategory = (typeof FEE_CATEGORIES)[number];
-export const FEE_LABELS: Record<FeeCategory, string> = { freight: 'Fret international', insurance: 'Assurance', port: 'Frais portuaires', handling: 'Manutention', transit: 'Transit', customs_duty: 'Droits de douane', customs_fees: 'Frais de douane', tax: 'Autres taxes', vat: 'TVA', forwarder: 'Transitaire', local_transport: 'Transport local', other: 'Autres frais attribuables' };
+export const FEE_LABELS: Record<FeeCategory, string> = { freight: 'Fret international', insurance: 'Assurance', port: 'Frais portuaires', handling: 'Manutention', transit: 'Transit', customs_duty: 'Droits de douane', customs_fees: 'Frais de douane', tax: 'Autres taxes', vat: 'TVA', forwarder: 'Transitaire', local_transport: 'Transport local', storage: 'Magasinage', other: 'Autres frais attribuables' };
 /** Colonne « droits et taxes » du coût de revient. */
 export const DUTY_CATEGORIES: readonly string[] = ['customs_duty', 'tax', 'vat'];
 /** Nature fiscale à qualifier explicitement : jamais de récupérabilité déduite automatiquement. */
@@ -20,9 +20,9 @@ export const TREATMENT_REQUIRED: readonly string[] = ['vat', 'tax'];
 export const TREATMENTS = ['capitalized', 'recoverable', 'excluded'] as const;
 export type Treatment = (typeof TREATMENTS)[number];
 export const TREATMENT_LABELS: Record<Treatment, string> = { capitalized: 'Incorporé au coût', recoverable: 'Récupérable (hors coût)', excluded: 'Non admissible (hors coût)' };
-export const METHODS = ['value', 'quantity', 'weight_net', 'weight_gross', 'volume', 'manual', 'direct'] as const;
+export const METHODS = ['value', 'quantity', 'weight_net', 'weight_gross', 'volume', 'customs_value', 'manual', 'direct'] as const;
 export type Method = (typeof METHODS)[number];
-export const METHOD_LABELS: Record<Method, string> = { value: 'Valeur', quantity: 'Quantité', weight_net: 'Poids net', weight_gross: 'Poids brut', volume: 'Volume', manual: 'Répartition manuelle', direct: 'Affectation directe' };
+export const METHOD_LABELS: Record<Method, string> = { value: 'Valeur', quantity: 'Quantité', weight_net: 'Poids net', weight_gross: 'Poids brut', volume: 'Volume', customs_value: 'Valeur douanière', manual: 'Répartition manuelle', direct: 'Affectation directe' };
 
 export interface CostItem {
   key: string; productId: string; reference: string; designation: string; unit: string; quantity: number;
@@ -30,6 +30,8 @@ export interface CostItem {
   purchaseMinor: number;
   /** Données PAR UNITÉ ; absentes : la méthode correspondante est refusée. */
   netWeightKg?: number | null | undefined; grossWeightKg?: number | null | undefined; volumeM3?: number | null | undefined;
+  /** Base douanière de la quantité (devise de base) ; absente tant que le calcul de dédouanement est incomplet. */
+  customsBaseMinor?: number | null | undefined;
   serials: string[];
 }
 export interface CostFee {
@@ -62,6 +64,10 @@ function shareFee(items: CostItem[], fee: CostFee): Shares {
   };
   const within = (indexes: number[], amount: number, out: number[]) => split(amount, indexes.map((i) => Math.round(items[i]!.quantity * 1000))).forEach((p, k) => { out[indexes[k]!]! += p; });
   if (fee.method === 'value') return byWeights(items.map((i) => i.purchaseMinor));
+  if (fee.method === 'customs_value') {
+    if (items.some((i) => i.customsBaseMinor === null || i.customsBaseMinor === undefined)) return bad('MISSING_DATA', `« ${name} » : base douanière manquante — complétez le calcul de dédouanement ou choisissez une autre méthode`);
+    return byWeights(items.map((i) => i.customsBaseMinor!));
+  }
   if (fee.method === 'quantity') {
     const units = [...new Set(items.map((i) => i.unit))];
     if (units.length > 1) return bad('UNIT_MIXED', `« ${name} » : répartition par quantité impossible entre unités différentes (${units.join(', ')}) — choisissez une autre méthode`);

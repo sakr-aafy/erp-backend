@@ -11,6 +11,7 @@ import { baseListQuery, idParam } from '../sales/document.http.js';
 import * as svc from './import.service.js';
 import * as ds from './dossier.service.js';
 import * as source from './invoice.source.js';
+import * as customs from './customs.service.js';
 import { sources } from './fee.sources.js';
 import { idemOf } from '../../services/idempotency.js';
 import { ImportFile } from '../../models/logistics.model.js';
@@ -42,6 +43,17 @@ importRoutes.post('/:id/links', can('imports:update'), validate({ params: idPara
 importRoutes.post('/:id/links/remove', can('imports:update'), validate({ params: idParam, body: ds.linkBody }), linkPermission, h(async (req: Request, res: Response) => { await ds.detach(cid(req), pid(req), req.body); await audit(req, { action: 'detach-document', resource: 'import-file', resourceId: pid(req), meta: { type: req.body.type, documentId: req.body.documentId } }); res.json(await ds.overview(cid(req), pid(req), req.auth!.permissions)); }));
 importRoutes.put('/:id/info', can('imports:update'), validate({ params: idParam, body: svc.infoBody }), h(async (req: Request, res: Response) => { const f = await svc.updateInfo(cid(req), pid(req), req.body); await audit(req, { action: 'update-info', resource: 'import-file', resourceId: f.id }); res.json(f); }));
 importRoutes.put('/:id/shipment', can('imports:update'), validate({ params: idParam, body: ds.shipmentBody }), h(async (req: Request, res: Response) => { await ds.setShipment(cid(req), pid(req), req.body); await audit(req, { action: 'update-shipment', resource: 'import-file', resourceId: pid(req) }); res.json(await svc.get(cid(req), pid(req))); }));
+importRoutes.get('/:id/customs', can('imports:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await customs.view(cid(req), pid(req)))));
+importRoutes.post('/:id/customs/preview', can('imports:update'), validate({ params: idParam, body: customs.customsBody }), h(async (req: Request, res: Response) => res.json(await customs.preview(cid(req), pid(req), req.body))));
+importRoutes.put('/:id/customs', can('imports:update'), validate({ params: idParam, body: customs.customsBody }), h(async (req: Request, res: Response) => {
+  const before = await customs.view(cid(req), pid(req)); const v = await customs.save(cid(req), pid(req), req.body);
+  const ratesChanged = v.lines.some((l, i) => (['ddPct', 'fodecPct', 'tvaPct', 'rpdPct'] as const).some((k) => l[k] !== before.lines[i]?.[k]));
+  await audit(req, { action: 'save-customs', resource: 'import-file', resourceId: pid(req), meta: { number: v.header.number, ratesChanged, totalValueMinor: v.inputs.totalValueMinor, previousValueMinor: before.inputs.totalValueMinor, declared: v.inputs.declared, reason: req.body.reason, totalMinor: v.totals.total } });
+  res.json(v); }));
+importRoutes.post('/:id/customs/confirm', can('imports:validate'), validate({ params: idParam, body: customs.confirmBody }), h(async (req: Request, res: Response) => {
+  const r = await customs.confirm(cid(req), uid(req), pid(req), req.body, idemOf(req));
+  if (!r.replayed) await audit(req, { action: 'confirm-customs', resource: 'import-file', resourceId: pid(req), meta: { number: r.view.header.number, calculated: r.view.confirmation?.calculated, amounts: r.view.confirmation?.amounts, reason: r.view.confirmation?.reason, vatTreatment: r.view.confirmation?.vatTreatment, acknowledged: req.body.acknowledge } });
+  res.status(r.replayed ? 200 : 201).json(r.view); }));
 importRoutes.post('/:id/upgrade', can('imports:validate'), validate({ params: idParam }), h(async (req: Request, res: Response) => { const f = await svc.upgrade(cid(req), pid(req)); await audit(req, { action: 'upgrade', resource: 'import-file', resourceId: f.id, meta: { number: f.number } }); res.json(f); }));
 for (const [path, mode] of [['finalize', 'final'], ['adjust', 'adjustment']] as const)
   importRoutes.post(`/:id/${path}`, can('imports:validate', 'costCalculation:view'), validate({ params: idParam, body: ds.finalizeBody }), h(async (req: Request, res: Response) => { const r = await ds.finalize(cid(req), uid(req), pid(req), mode, req.body, idemOf(req)); if (!r.replayed) await audit(req, { action: path, resource: 'import-file', resourceId: pid(req), meta: { version: r.version, totalMinor: (r.totals as { totalMinor?: number }).totalMinor, appliedMinor: r.appliedMinor, varianceMinor: r.varianceMinor, acknowledged: req.body.acknowledge } }); res.status(r.replayed ? 200 : 201).json(r); }));

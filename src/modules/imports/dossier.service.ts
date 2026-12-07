@@ -19,7 +19,7 @@ import { startOfDay } from '../../services/fiscal.service.js';
 import { minorInt } from '../parties/party.shared.js';
 import { currencies, toBase } from '../purchases/purchase.money.js';
 import { resolveRate } from './import.service.js';
-import { dossierState, latestFinalization, storeTotals, type Charge, type Dossier, type ReceivedItem } from './dossier.state.js';
+import { dossierState, latestFinalization, shipmentRows, storeTotals, type Charge, type Dossier, type ReceivedItem } from './dossier.state.js';
 import { reserve, dossiersUsing, type FeeSource } from './fee.sources.js';
 import { FEE_CATEGORIES, FEE_LABELS, METHODS, METHOD_LABELS, TREATMENT_REQUIRED, TREATMENTS, TREATMENT_LABELS, split, type CostLine, type FeeCategory } from './landed.calc.js';
 import { syncMachines } from '../machines/machine.sync.js';
@@ -150,7 +150,7 @@ async function buildFee(companyId: Id, f: Dossier, b: FeeBody, session: ClientSe
   return { type: original?.type ?? b.type, label: b.label ?? original?.label ?? undefined, amountMinor: b.amountMinor, currency, exchangeRate: rate, rateDate: date, amountBaseMinor, date, allocation: method,
     treatment: original?.treatment ?? b.treatment ?? 'capitalized', direct, manual, justification: b.justification, correctsId: original?._id };
 }
-const sourceOf = (c: Charge): FeeSource | null => (c.source?.kind ? { kind: c.source.kind as FeeSource['kind'], invoiceId: c.source.invoiceId, lineId: c.source.lineId, part: c.source.part as 'ht' | 'vat', expenseId: c.source.expenseId } : null);
+const sourceOf = (c: Charge): FeeSource | null => (c.source?.kind && c.source.kind !== 'customs_calc' ? { kind: c.source.kind as FeeSource['kind'], invoiceId: c.source.invoiceId, lineId: c.source.lineId, part: c.source.part as 'ht' | 'vat', expenseId: c.source.expenseId } : null);
 function assertFeesOpen(status: string) { if (status === 'cancelled') throw AppError.conflict('Dossier annulé'); }
 
 export async function addFee(companyId: Id, userId: Id, id: string, b: FeeBody, idem?: Idem) {
@@ -171,6 +171,7 @@ export async function addFee(companyId: Id, userId: Id, id: string, b: FeeBody, 
 }
 function editableFee(f: { charges: unknown }, feeId: string) {
   const c = (f.charges as Charge[]).find((x) => String(x._id) === feeId); if (!c) throw AppError.notFound('Frais introuvable');
+  if (c.source?.kind === 'customs_calc') throw new AppError(409, 'Frais issu du calcul de dédouanement : modifiez-le dans l’onglet « Calcul de dédouanement »', 'CUSTOMS_FEE');
   if (c.version) throw new AppError(409, 'Frais figé par la finalisation : saisissez une correction ou un complément, puis régularisez', 'FEE_LOCKED');
   return c;
 }
@@ -251,7 +252,7 @@ async function settle(companyId: Id, userId: Id, id: string, mode: 'final' | 'ad
   const [snapshot] = await ImportFinalization.create([{ companyId, importFileId: f._id, version, kind: mode, userId, userName: await userName(userId, session), note: b.note, acknowledged: warnings,
     lines, fees: (f.charges as unknown as Charge[]).map((c) => ({ id: String(c._id), category: c.type, label: c.label ?? null, amountMinor: c.amountMinor, currency: c.currency, exchangeRate: c.exchangeRate, amountBaseMinor: c.amountBaseMinor, method: c.allocation, treatment: c.treatment ?? 'capitalized',
       source: c.source?.kind ? { kind: c.source.kind, number: c.source.number, label: c.source.label } : null, manual: c.manual ?? [], direct: c.direct ?? null, new: !c.version })),
-    totals: state.result.totals, appliedMinor, varianceMinor }] as never[], { session });
+    totals: state.result.totals, customs: f.toObject().customsCalc?.confirmed ?? undefined, appliedMinor, varianceMinor }] as never[], { session });
   for (const c of f.charges as unknown as Charge[]) if (!c.version) c.version = version;
   f.currentVersion = version; if (mode === 'final') { f.status = 'finalized'; f.finalizedAt = new Date(); }
   touch(f); await f.save({ session });
@@ -313,7 +314,7 @@ export async function overview(companyId: Id, id: string, perms: ReadonlySet<str
       paid: perms.has('treasury:view') ? { debitedMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + (p.advance && p.attached ? p.debitedMinor : p.onDossierMinor && p.amountMinor ? Math.round(p.debitedMinor * Math.min(1, p.onDossierMinor / p.amountMinor)) : 0), 0),
         fxMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + p.fxMinor, 0), bankFeesMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + p.bankFeesMinor, 0), advancesAvailableMinor: paymentRows.reduce((s, p) => s + p.availableMinor, 0) } : null,
       appliedMinor: finals.reduce((s, x) => s + (x.appliedMinor ?? 0), 0), varianceMinor: finals.reduce((s, x) => s + (x.varianceMinor ?? 0), 0) },
-    quantities: state.quantities, lines, fees: (f.charges as unknown as Charge[]).map(feeDto), issues: state.result.issues, blockers: f.status === 'finalized' ? [] : state.blockers, warnings: f.status === 'finalized' ? state.warnings.filter((w) => (f.charges as unknown as Charge[]).some((c) => !c.version && w.code.endsWith(String(c._id)))) : state.warnings,
+    quantities: state.quantities, shipment: await shipmentRows(companyId, lean, state.quantities), lines, fees: (f.charges as unknown as Charge[]).map(feeDto), issues: state.result.issues, blockers: f.status === 'finalized' ? [] : state.blockers, warnings: f.status === 'finalized' ? state.warnings.filter((w) => (f.charges as unknown as Charge[]).some((c) => !c.version && w.code.endsWith(String(c._id)))) : state.warnings,
     documents: view ? { orders: rows('order', orders), invoices: rows('invoice', invoices), receipts: rows('receipt', receipts) } : null, payments: perms.has('treasury:view') ? paymentRows : null,
     finalizations: finals.map((x) => ({ version: x.version, kind: x.kind, at: (x as unknown as { createdAt: Date }).createdAt, userName: x.userName ?? '', totals: x.totals, appliedMinor: x.appliedMinor ?? 0, varianceMinor: x.varianceMinor ?? 0, acknowledged: x.acknowledged, note: x.note ?? null })),
   };

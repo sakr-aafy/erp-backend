@@ -9,6 +9,7 @@ import { Product, Unit } from '../../models/product.model.js';
 import { needsDimensionReview } from '../products/product.pricing.js';
 import { currencies, toBase } from '../purchases/purchase.money.js';
 import { mulQty } from '../../services/calculation.service.js';
+import { customsBaseOf, customsState, isFrozen } from './customs.state.js';
 import { computeLanded, FEE_LABELS, type CostFee, type CostItem, type FeeCategory, type LandedResult, type Method, type Treatment } from './landed.calc.js';
 
 type Id = Types.ObjectId; export type Dossier = ImportFileDoc & { _id: Id };
@@ -26,15 +27,27 @@ export const feeOf = (c: Charge): CostFee => ({ id: String(c._id), category: c.t
   manual: c.manual?.length ? c.manual.map((m) => ({ productId: String(m.productId), amountMinor: m.amountMinor ?? 0 })) : undefined });
 
 interface Logistic { netWeightKg?: number | null | undefined; grossWeightKg?: number | null | undefined; volumeM3?: number | null | undefined }
-/** Poids et volume par unité : données réelles saisies dans le dossier, sinon fiche article (jamais d'ancienne saisie « par colis »). */
+/**
+ * Poids et volume par unité : saisie du dossier, sinon instantané pris à l'ajout de la ligne, sinon fiche article tant que le
+ * dossier n'est pas finalisé (jamais d'ancienne saisie « par colis »).
+ */
 async function logisticsOf(companyId: Id, f: Dossier, productIds: string[], session?: ClientSession) {
   const products = await Product.find({ companyId, _id: { $in: productIds } }).session(session ?? null).lean();
   const units = new Map((await Unit.find({ companyId }).session(session ?? null).lean()).map((u) => [String(u._id), u.name]));
   return new Map(products.map((p) => {
-    const own = f.shipment?.find((s) => String(s.productId) === String(p._id)); const sheet = needsDimensionReview(p.packaging) ? undefined : p.packaging;
-    const data: Logistic = { netWeightKg: own?.unitNetWeightKg ?? sheet?.netWeightKg, grossWeightKg: own?.unitGrossWeightKg ?? sheet?.grossWeightKg, volumeM3: own?.unitVolumeM3 ?? sheet?.volumeM3 };
-    return [String(p._id), { ...data, reference: p.reference, name: p.name, unit: units.get(String(p.unitId)) ?? '' }];
+    const id = String(p._id); const own = f.shipment?.find((s) => String(s.productId) === id);
+    const line = f.lines.find((l) => String(l.productId) === id)?.packaging; const snap = line?.parcelCount ? undefined : line;
+    const sheet = isFrozen(f) || needsDimensionReview(p.packaging) ? undefined : p.packaging;
+    const data: Logistic = { netWeightKg: own?.unitNetWeightKg ?? snap?.unitNetWeightKg ?? sheet?.netWeightKg, grossWeightKg: own?.unitGrossWeightKg ?? snap?.unitGrossWeightKg ?? sheet?.grossWeightKg, volumeM3: own?.unitVolumeM3 ?? snap?.unitVolumeM3 ?? sheet?.volumeM3 };
+    return [id, { ...data, reference: p.reference, name: p.name, unit: units.get(String(p.unitId)) ?? '', entered: !!own }];
   }));
+}
+
+/** Tableau « Poids et volumes de l'expédition » : valeur unitaire retenue par article et quantité concernée. */
+export async function shipmentRows(companyId: Id, f: Dossier, quantities: { productId: string; reference: string; designation: string; expected: number; received: number }[]) {
+  const info = await logisticsOf(companyId, f, quantities.map((q) => q.productId));
+  return quantities.map((q) => { const p = info.get(q.productId);
+    return { productId: q.productId, reference: q.reference, designation: q.designation, quantity: q.expected || q.received, unitNetWeightKg: p?.netWeightKg ?? null, unitGrossWeightKg: p?.grossWeightKg ?? null, unitVolumeM3: p?.volumeM3 ?? null, entered: p?.entered ?? false }; });
 }
 
 /** Marchandises réellement reçues et acceptées dans le dossier, à leur valeur comptable. */
@@ -44,6 +57,7 @@ export async function receivedItems(companyId: Id, f: Dossier, session?: ClientS
   const links = await PurchaseLink.find({ companyId, kind: 'invoice_receipt', status: 'active', receiptId: { $in: receipts.map((r) => r._id) } }).sort({ createdAt: 1 }).session(session ?? null).lean();
   const invoices = new Map((await PurchaseInvoice.find({ companyId, _id: { $in: links.map((l) => l.invoiceId!) } }).session(session ?? null).lean()).map((i) => [String(i._id), i]));
   const info = await logisticsOf(companyId, f, receipts.flatMap((r) => r.lines.map((l) => String(l.productId))), session);
+  const base = customsBaseOf(await customsState(companyId, f, session));
   const out: ReceivedItem[] = [];
   for (const r of receipts) for (const l of r.lines) {
     if (!(l.quantity > 0)) continue;
@@ -54,7 +68,7 @@ export async function receivedItems(companyId: Id, f: Dossier, session?: ClientS
     const il = inv?.lines.find((x) => String((x as unknown as { _id: Id })._id) === String(first!.invoiceLineId));
     const p = info.get(String(l.productId));
     out.push({ key: lineId, receiptLineId: lineId, receiptId: String(r._id), receiptNumber: r.number, receiptDate: r.receiptDate, warehouseId: String(r.warehouseId), productId: String(l.productId), reference: p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity, purchaseMinor,
-      netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [...(l.serials ?? [])], invoicedQty: l.invoicedQty ?? 0,
+      netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [...(l.serials ?? [])], customsBaseMinor: base({ sourceInvoiceLineId: String(l.invoiceLineId ?? first?.invoiceLineId ?? '') || null, productId: String(l.productId) }, l.quantity), invoicedQty: l.invoicedQty ?? 0,
       originCurrency: inv?.currency ?? l.valuation?.currency ?? null, originUnitPriceMinor: il?.unitPriceMinor ?? l.valuation?.unitPriceMinor ?? null, originRate: inv?.exchangeRate ?? l.valuation?.rate ?? null });
   }
   return out;
@@ -64,8 +78,9 @@ export async function receivedItems(companyId: Id, f: Dossier, session?: ClientS
 export async function expectedItems(companyId: Id, f: Dossier, session?: ClientSession): Promise<CostItem[]> {
   const c = await currencies(companyId, session);
   const info = await logisticsOf(companyId, f, f.lines.map((l) => String(l.productId)), session);
+  const base = customsBaseOf(await customsState(companyId, f, session));
   return f.lines.map((l) => { const p = info.get(String(l.productId));
-    return { key: String((l as unknown as { _id: Id })._id), productId: String(l.productId), reference: l.reference ?? p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity,
+    return { customsBaseMinor: base({ lineId: String((l as unknown as { _id: Id })._id), productId: String(l.productId) }, l.quantity), key: String((l as unknown as { _id: Id })._id), productId: String(l.productId), reference: l.reference ?? p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity,
       purchaseMinor: toBase(c, l.netHtMinor ?? mulQty(l.unitPriceMinor, l.quantity), f.currency, f.exchangeRate) /* net de la facture source (remises) lorsqu'elle existe */, netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [] }; });
 }
 
@@ -109,6 +124,10 @@ export async function dossierState(companyId: Id, f: Dossier, session?: ClientSe
   for (const c of charges) if (!c.source?.kind && !c.correctsId && (c.treatment ?? 'capitalized') === 'capitalized' && !c.justification && !proofs.includes(String(c._id)))
     warnings.push({ code: `UNSOURCED_FEE:${String(c._id)}`, message: `Frais « ${c.label || FEE_LABELS[c.type as FeeCategory]} » sans facture, dépense ni justificatif` });
   if (charges.some((c) => c.type === 'customs_duty') && !f.customsInfo?.declarationNumber) warnings.push({ code: 'NO_DECLARATION', message: 'Droits de douane saisis sans numéro de déclaration douanière' });
+  // Calcul de dédouanement : seuls les droits CONFIRMÉS sont dans les frais
+  const confirmed = f.customsCalc?.confirmed as { hash?: string } | undefined;
+  if (confirmed && !isFrozen(f) && (await customsState(companyId, f, session)).hash !== confirmed.hash) blockers.push({ code: 'CUSTOMS_STALE', message: 'Calcul de dédouanement modifié depuis sa confirmation : confirmez-le à nouveau' });
+  else if (!confirmed && f.customsCalc?.totalValueMinor) warnings.push({ code: 'CUSTOMS_NOT_CONFIRMED', message: 'Calcul de dédouanement non confirmé : ses droits et taxes ne sont pas dans les frais' });
   return { basis, items, received, result, quantities: [...byProduct.values()], blockers, warnings };
 }
 

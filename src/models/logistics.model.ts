@@ -213,14 +213,16 @@ const importFileSchema = new Schema({
     /** Ligne de la facture d'achat source (dossier ouvert depuis une facture) : remise et net HT de la facture. */
     sourceInvoiceLineId: Schema.Types.ObjectId, discountPct: Number, netHtMinor: Number,
     /** Valeurs douanières et logistiques de l'article À LA DATE d'ajout au dossier (instantané : une modification ultérieure de l'article ne change jamais un dossier). */
-    customs: { type: new Schema({ supplierHsCode: String, tnHsCode: String, ddPct: Number, fodecPct: Number, rpdPct: Number, originCountry: String, provenanceCountry: String, specialRegulation: String, vatRateCode: String, capturedAt: Date }, { _id: false }) },
+    customs: { type: new Schema({ supplierHsCode: String, tnHsCode: String, ddPct: Number, fodecPct: Number, rpdPct: Number, originCountry: String, provenanceCountry: String, specialRegulation: String, vatRateCode: String, capturedAt: Date,
+      /** Saisie propre au dossier : taux de TVA retenu, position douanière et montant (devise) retenu par la douane. */
+      vatPct: Number, position: Number, amountMinor: Number }, { _id: false }) },
     packaging: { type: new Schema({ unitVolumeM3: Number, unitNetWeightKg: Number, unitGrossWeightKg: Number, packagingType: String, parcelCount: Number }, { _id: false }) } }, { _id: true })],
   charges: [new Schema({ type: { type: String, enum: CHARGE_TYPES, required: true }, label: String, amountMinor: { type: Number, required: true }, currency: { type: String, uppercase: true, required: true }, exchangeRate: { type: Number, required: true },
     rateDate: Date, amountBaseMinor: { type: Number, default: 0 }, allocation: { type: String, enum: METHODS, default: 'value' }, date: Date,
     /** Nouveau suivi : traitement (absent = incorporé), cible, répartition manuelle, source financière existante, version qui l'a figé. */
     treatment: { type: String, enum: TREATMENTS }, direct: { type: new Schema({ productId: oid('Product'), serial: String }, { _id: false }) },
     manual: { type: [new Schema({ productId: oid('Product', true), amountMinor: Number }, { _id: false })], default: undefined },
-    source: { type: new Schema({ kind: { type: String, enum: ['purchase_invoice', 'expense'] }, invoiceId: oid('PurchaseInvoice'), lineId: Schema.Types.ObjectId, part: { type: String, enum: ['ht', 'vat'] }, expenseId: oid('Expense'), number: String, label: String, supplierId: oid('Supplier') }, { _id: false }) },
+    source: { type: new Schema({ kind: { type: String, enum: ['purchase_invoice', 'expense', 'customs_calc'] }, invoiceId: oid('PurchaseInvoice'), lineId: Schema.Types.ObjectId, part: { type: String, enum: ['ht', 'vat'] }, expenseId: oid('Expense'), number: String, label: String, supplierId: oid('Supplier') }, { _id: false }) },
     justification: String, version: Number, correctsId: Schema.Types.ObjectId, createdBy: oid('User') }, { _id: true })],
   documents: [new Schema({ name: { type: String, required: true }, kind: { type: String, default: 'other' }, status: { type: String, enum: ['pending', 'received'], default: 'pending' }, fileName: String, storedName: String, mime: String, size: Number, uploadedAt: Date,
     /** Fichier en base (GridFS) ; les anciens fichiers restent sur le disque (`storedName`). */
@@ -234,6 +236,9 @@ const importFileSchema = new Schema({
   originCountry: String, shippingCountry: String, supplierProformaRef: String, commercialRef: String, shipmentDate: Date, arrivalDate: Date, warehouseDate: Date,
   logistics: { type: new Schema({ carrier: String, insurer: String, insurancePolicy: String, departurePort: String, arrivalPort: String, transit: String, forwarder: String, localCarrier: String }, { _id: false }) },
   customsInfo: { type: new Schema({ declarationNumber: String, declarationDate: Date, receiptRefs: String, tariffNotes: String }, { _id: false }) },
+  /** Calcul de dédouanement : saisies de la déclaration et dernière confirmation (figée). */
+  customsCalc: { type: new Schema({ totalValueMinor: Number, totalForeignMinor: Number, customsRate: Number, rpdMinimumMinor: Number, reason: String, savedAt: Date,
+    declared: { type: new Schema({ dd: Number, fodec: Number, tva: Number, rpd: Number }, { _id: false }) }, confirmed: Schema.Types.Mixed }, { _id: false }) },
   /** Données réelles d'expédition par unité (priment sur la fiche article pour la répartition). */
   shipment: { type: [new Schema({ productId: oid('Product', true), unitNetWeightKg: Number, unitGrossWeightKg: Number, unitVolumeM3: Number }, { _id: false })], default: undefined },
   warehouseId: oid('Warehouse'), receiptId: oid('GoodsReceipt'), notes: String, createdBy: oid('User'), closedAt: Date, integratedAt: Date, cancelledAt: Date,

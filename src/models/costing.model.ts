@@ -12,7 +12,7 @@ const finalizationSchema = new Schema({
   userId: oid('User'), userName: String, note: String,
   /** Anomalies non bloquantes acceptées explicitement. */
   acknowledged: [new Schema({ code: String, message: String }, { _id: false })],
-  lines: { type: [Schema.Types.Mixed], default: [] }, fees: { type: [Schema.Types.Mixed], default: [] }, totals: Schema.Types.Mixed,
+  lines: { type: [Schema.Types.Mixed], default: [] }, fees: { type: [Schema.Types.Mixed], default: [] }, totals: Schema.Types.Mixed, customs: Schema.Types.Mixed,
   /** Écarts de valorisation de cette version : part ajoutée au stock et part des unités déjà sorties. */
   appliedMinor: { type: Number, default: 0 }, varianceMinor: { type: Number, default: 0 },
 }, { timestamps: { createdAt: true, updatedAt: false } });

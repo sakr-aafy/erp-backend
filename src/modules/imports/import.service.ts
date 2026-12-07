@@ -112,6 +112,12 @@ async function buildLines(companyId: Id, lines: z.infer<typeof lineBody>[], curr
       customs: { supplierHsCode: c?.supplierHsCode, tnHsCode: c?.tnHsCode, ddPct: c?.ddPct, fodecPct: c?.fodecPct, rpdPct: c?.rpdPct, originCountry: c?.originCountry, provenanceCountry: c?.provenanceCountry, specialRegulation: c?.specialRegulation, vatRateCode: p.vatRateCode, capturedAt: new Date() },
       packaging: { unitVolumeM3: pk?.volumeM3, unitNetWeightKg: pk?.netWeightKg, unitGrossWeightKg: pk?.grossWeightKg, packagingType: pk?.typeLabel ?? pk?.type, parcelCount: needsDimensionReview(pk) ? pk?.parcelCount : undefined } }; });
 }
+/** Dossier modifié : les valeurs douanières et logistiques déjà portées par un article du dossier sont conservées. */
+function keepEntries(next: Awaited<ReturnType<typeof buildLines>>, current: Lean['lines']) {
+  const old = [...current];
+  return next.map((l) => { const i = old.findIndex((x) => String(x.productId) === String(l.productId)); if (i < 0) return l; const [x] = old.splice(i, 1);
+    return { ...l, customs: (x as { customs?: unknown }).customs ?? l.customs, packaging: (x as { packaging?: unknown }).packaging ?? l.packaging }; });
+}
 /** Nouveau dossier : les totaux affichés sont ceux du calcul courant (estimation tant qu'aucune réception n'existe). */
 async function refreshed(companyId: Id, id: Id, session: ClientSession) { await storeTotals(companyId, id, session); return toDto((await getOwn(companyId, id.toString(), session)).toObject() as Lean); }
 export const info = (b: z.infer<typeof infoBody>) => Object.fromEntries((Object.keys(infoShape) as (keyof typeof infoShape)[]).filter((k) => b[k] !== undefined).map((k) => [k, b[k] === null ? undefined : b[k]]));
@@ -136,7 +142,7 @@ export async function update(companyId: Id, id: string, b: z.infer<typeof create
   if (String(f.supplierId) !== String(sup._id)) { assertSupplierActive(sup); if (await hasDocuments(companyId, f._id)) throw new AppError(409, 'Des documents d’achat sont rattachés au dossier : retirez-les avant de changer de fournisseur', 'DOSSIER_HAS_DOCUMENTS'); }
   const date = startOfDay(b.orderDate ?? f.orderDate); await decimalsOf(companyId, b.currency);
   const rate = b.exchangeRate ? { rate: b.exchangeRate, rateDate: date } : await resolveRate(companyId, b.currency, date);
-  f.set({ supplierId: sup._id, supplier: { name: sup.name, taxId: sup.taxId }, currency: b.currency, exchangeRate: rate.rate, exchangeRateDate: rate.rateDate, orderDate: date, reference: b.reference, lines: await buildLines(companyId, b.lines, f.lines), notes: b.notes });
+  f.set({ supplierId: sup._id, supplier: { name: sup.name, taxId: sup.taxId }, currency: b.currency, exchangeRate: rate.rate, exchangeRateDate: rate.rateDate, orderDate: date, reference: b.reference, lines: keepEntries(await buildLines(companyId, b.lines, f.lines), f.lines), notes: b.notes });
   // les frais déjà saisis dans une autre devise gardent leur propre taux ; ceux dans la devise du dossier suivent son taux
   if (f.flow !== 2) { f.set(info(b)); await recompute(f as never); await f.save(); return toDto(f.toObject() as Lean); }
   return withTransaction(async (session) => { f.set(info(b)); f.revision = (f.revision ?? 0) + 1; await recompute(f as never); await f.save({ session }); return refreshed(companyId, f._id, session); });
@@ -168,7 +174,7 @@ async function releaseSource(companyId: Id, dossierId: Id, invoiceId: Id, sessio
 async function release(companyId: Id, f: Awaited<ReturnType<typeof getOwn>>, session: ClientSession) {
   if (f.sourceInvoiceId) await releaseSource(companyId, f._id, f.sourceInvoiceId, session);
   if (await hasDocuments(companyId, f._id, session)) throw new AppError(409, 'Retirez d’abord les documents d’achat rattachés au dossier', 'DOSSIER_HAS_DOCUMENTS');
-  for (const c of f.charges) if (c.source?.kind) await reserve(companyId, { kind: c.source.kind as 'expense', invoiceId: c.source.invoiceId, lineId: c.source.lineId, part: c.source.part as 'ht', expenseId: c.source.expenseId }, -(c.amountBaseMinor ?? 0), session);
+  for (const c of f.charges) if (c.source?.kind && c.source.kind !== 'customs_calc') await reserve(companyId, { kind: c.source.kind as 'expense', invoiceId: c.source.invoiceId, lineId: c.source.lineId, part: c.source.part as 'ht', expenseId: c.source.expenseId }, -(c.amountBaseMinor ?? 0), session);
 }
 export async function remove(companyId: Id, id: string) {
   return withTransaction(async (session) => {
