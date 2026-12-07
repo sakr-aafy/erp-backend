@@ -82,6 +82,7 @@ export async function detach(companyId: Id, id: string, b: z.infer<typeof linkBo
   return withTransaction(async (session) => {
     const f = await dossier(companyId, id, session);
     if (f.status === 'finalized' && b.type !== 'payment') throw new AppError(409, 'Dossier finalisé : ses documents ne se retirent plus', 'DOSSIER_FINALIZED');
+    if (b.type === 'invoice' && String(f.sourceInvoiceId ?? '') === b.documentId) throw new AppError(409, 'Facture source du dossier : supprimez ou annulez le dossier pour la libérer', 'SOURCE_INVOICE');
     const model = MODELS[b.type] as typeof PurchaseOrder;
     const u = await model.collection.updateOne({ _id: (await model.findOne({ _id: b.documentId, companyId }).session(session).select('_id').lean())?._id, companyId, importDossierId: f._id }, { $unset: { importDossierId: '' } }, { session });
     if (!u.matchedCount) throw AppError.notFound('Ce document n’est pas rattaché à ce dossier');

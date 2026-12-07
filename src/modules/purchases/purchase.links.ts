@@ -142,7 +142,16 @@ export class Ledger {
       eventKey: `purchaseLink:${linkId}`, source: { type: 'goodsReceipt', id: rc._id, number: rc.number }, note: `Régularisation selon la facture ${inv.number ?? inv.supplierInvoiceNumber}` });
     const id = await this.save(r, q, { _id: linkId, supplierId: inv.supplierId, productId: rl.productId, valuation: { provisionalMinor, finalMinor, ...adjusted } });
     await this.propagate(inv, il, rc, rl, q);
+    await this.followDossier(inv, rc);
     return { id };
+  }
+
+  /** Réception rapprochée après coup de la facture source d'un dossier encore ouvert : elle rejoint ce dossier. */
+  private async followDossier(inv: Invoice, rc: Receipt) {
+    if (!inv.importDossierId || rc.importDossierId) return;
+    // Écriture sur le dossier : une finalisation simultanée entre en conflit
+    const open = await ImportFile.updateOne({ _id: inv.importDossierId, companyId: this.companyId, sourceInvoiceId: inv._id, status: { $nin: ['finalized', 'cancelled'] } }, { $inc: { revision: 1 } }, { session: this.session });
+    if (open.matchedCount) { rc.importDossierId = inv.importDossierId; rc.purchaseType = 'import'; this.dirty.add(String(rc._id)); }
   }
 
   /** Coût de revient finalisé : la valeur d'achat des réceptions du dossier ne se modifie plus. */

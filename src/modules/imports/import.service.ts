@@ -21,7 +21,9 @@ import { computeImport, toBaseMinor } from './import.calc.js';
 import { dossierState, storeTotals, type Dossier } from './dossier.state.js';
 import { reserve } from './fee.sources.js';
 import { FEE_CATEGORIES } from './landed.calc.js';
-import { PurchaseInvoice, PurchaseOrder } from '../../models/logistics.model.js';
+import { PurchaseInvoice, PurchaseLink, PurchaseOrder } from '../../models/logistics.model.js';
+import { ProductSerial } from '../../models/product.model.js';
+import { syncMachines } from '../machines/machine.sync.js';
 import { SupplierPayment } from '../../models/finance.model.js';
 import { AuditLog } from '../../models/audit-log.model.js';
 import { User } from '../../models/user.model.js';
@@ -71,12 +73,12 @@ export async function saveRate(companyId: Id, b: z.infer<typeof rateBody>) {
 export function toDto(f: Lean) {
   return { id: f._id.toString(), number: f.number, status: f.status, supplierId: f.supplierId.toString(), supplier: f.supplier, currency: f.currency, exchangeRate: f.exchangeRate, exchangeRateDate: f.exchangeRateDate, orderDate: f.orderDate, reference: f.reference ?? null, notes: f.notes ?? null,
     lines: f.lines.map((l) => ({ id: (l as { _id: Id })._id.toString(), productId: l.productId!.toString(), reference: l.reference ?? null, designation: l.designation ?? null, quantity: l.quantity, unitPriceMinor: l.unitPriceMinor, fobBaseMinor: l.fobBaseMinor ?? 0,
-      allocatedChargesMinor: l.allocatedChargesMinor ?? 0, landedTotalMinor: l.landedTotalMinor ?? 0, unitLandedMinor: l.unitLandedMinor ?? 0, serials: l.serials ?? [], customs: l.customs ?? null, packaging: l.packaging ?? null })),
+      allocatedChargesMinor: l.allocatedChargesMinor ?? 0, landedTotalMinor: l.landedTotalMinor ?? 0, unitLandedMinor: l.unitLandedMinor ?? 0, serials: l.serials ?? [], customs: l.customs ?? null, packaging: l.packaging ?? null, discountPct: l.discountPct ?? 0, netHtMinor: l.netHtMinor ?? null, sourceInvoiceLineId: l.sourceInvoiceLineId ? String(l.sourceInvoiceLineId) : null })),
     charges: f.charges.map((c) => ({ id: (c as { _id: Id })._id.toString(), type: c.type, label: c.label ?? null, amountMinor: c.amountMinor, currency: c.currency, exchangeRate: c.exchangeRate, rateDate: c.rateDate ?? null, amountBaseMinor: c.amountBaseMinor ?? 0, allocation: c.allocation, date: c.date ?? null })),
     documents: f.documents.map((d) => ({ id: (d as { _id: Id })._id.toString(), name: d.name, kind: d.kind, status: d.status, fileName: d.fileName ?? null, hasFile: !!(d.storedName || d.fileId), size: d.size ?? null, mime: d.mime ?? null, uploadedAt: d.uploadedAt ?? null, author: d.uploadedByName ?? null,
       linked: d.linked?.type ? { type: d.linked.type, id: String(d.linked.id), number: d.linked.number ?? null } : null })),
     totals: f.totals, warehouseId: f.warehouseId?.toString() ?? null, receiptId: f.receiptId?.toString() ?? null, closedAt: f.closedAt ?? null, integratedAt: f.integratedAt ?? null,
-    flow: f.flow ?? 1, finalizedAt: f.finalizedAt ?? null, version: f.currentVersion ?? 0,
+    sourceInvoiceId: f.sourceInvoiceId ? String(f.sourceInvoiceId) : null, flow: f.flow ?? 1, finalizedAt: f.finalizedAt ?? null, version: f.currentVersion ?? 0,
     originCountry: f.originCountry ?? null, shippingCountry: f.shippingCountry ?? null, supplierProformaRef: f.supplierProformaRef ?? null, commercialRef: f.commercialRef ?? null, shipmentDate: f.shipmentDate ?? null, arrivalDate: f.arrivalDate ?? null, warehouseDate: f.warehouseDate ?? null,
     logistics: f.logistics ?? null, customsInfo: f.customsInfo ?? null, shipment: (f.shipment ?? []).map((s) => ({ productId: String(s.productId), unitNetWeightKg: s.unitNetWeightKg ?? null, unitGrossWeightKg: s.unitGrossWeightKg ?? null, unitVolumeM3: s.unitVolumeM3 ?? null })),
     editableLines: f.flow === 2 ? !['finalized', 'cancelled'].includes(f.status) : ['draft', 'ordered'].includes(f.status), chargesOpen: f.flow === 2 ? f.status !== 'cancelled' : !['closed', 'integrated', 'cancelled'].includes(f.status), createdAt: f.createdAt };
@@ -112,7 +114,7 @@ async function buildLines(companyId: Id, lines: z.infer<typeof lineBody>[], curr
 }
 /** Nouveau dossier : les totaux affichés sont ceux du calcul courant (estimation tant qu'aucune réception n'existe). */
 async function refreshed(companyId: Id, id: Id, session: ClientSession) { await storeTotals(companyId, id, session); return toDto((await getOwn(companyId, id.toString(), session)).toObject() as Lean); }
-const info = (b: z.infer<typeof infoBody>) => Object.fromEntries((Object.keys(infoShape) as (keyof typeof infoShape)[]).filter((k) => b[k] !== undefined).map((k) => [k, b[k] === null ? undefined : b[k]]));
+export const info = (b: z.infer<typeof infoBody>) => Object.fromEntries((Object.keys(infoShape) as (keyof typeof infoShape)[]).filter((k) => b[k] !== undefined).map((k) => [k, b[k] === null ? undefined : b[k]]));
 export async function create(companyId: Id, userId: Id, b: z.infer<typeof createBody>) {
   const sup = await Supplier.findOne({ _id: b.supplierId, companyId }).lean();
   if (!sup) throw AppError.badRequest('Fournisseur invalide'); if (!sup.isForeign) throw AppError.badRequest('Seul un fournisseur étranger peut faire l’objet d’un dossier d’importation');
@@ -128,6 +130,8 @@ export async function create(companyId: Id, userId: Id, b: z.infer<typeof create
 }
 export async function update(companyId: Id, id: string, b: z.infer<typeof createBody>) {
   const f = await getOwn(companyId, id); if (f.flow === 2 ? ['finalized', 'cancelled'].includes(f.status) : !['draft', 'ordered'].includes(f.status)) throw AppError.conflict('Lignes non modifiables à ce stade du dossier');
+  // Dossier ouvert depuis une facture : fournisseur, devise, taux et lignes sont ceux de la facture, jamais ressaisis
+  if (f.sourceInvoiceId) return withTransaction(async (session) => { const x = await getOwn(companyId, id, session); x.set({ orderDate: startOfDay(b.orderDate ?? x.orderDate), reference: b.reference, notes: b.notes, ...info(b) }); x.revision = (x.revision ?? 0) + 1; await x.save({ session }); return refreshed(companyId, x._id, session); });
   const sup = await Supplier.findOne({ _id: b.supplierId, companyId }).lean(); if (!sup?.isForeign) throw AppError.badRequest('Fournisseur étranger requis');
   if (String(f.supplierId) !== String(sup._id)) { assertSupplierActive(sup); if (await hasDocuments(companyId, f._id)) throw new AppError(409, 'Des documents d’achat sont rattachés au dossier : retirez-les avant de changer de fournisseur', 'DOSSIER_HAS_DOCUMENTS'); }
   const date = startOfDay(b.orderDate ?? f.orderDate); await decimalsOf(companyId, b.currency);
@@ -141,10 +145,29 @@ export async function updateInfo(companyId: Id, id: string, b: z.infer<typeof in
   const f = await getOwn(companyId, id); if (f.status === 'cancelled') throw AppError.conflict('Dossier annulé');
   f.set(info(b)); await f.save(); return toDto(f.toObject() as Lean);
 }
-const hasDocuments = async (companyId: Id, id: Id) => !!(await Promise.all([PurchaseOrder, PurchaseInvoice, GoodsReceipt, SupplierPayment].map((m) => (m as typeof PurchaseOrder).exists({ companyId, importDossierId: id })))).some(Boolean);
+const hasDocuments = async (companyId: Id, id: Id, session?: ClientSession) => {
+  for (const m of [PurchaseOrder, PurchaseInvoice, GoodsReceipt, SupplierPayment]) if (await (m as typeof PurchaseOrder).exists({ companyId, importDossierId: id }).session(session ?? null)) return true;
+  return false;
+};
+/** La facture source et ce qui lui est lié (réceptions, commandes) redeviennent libres ; les documents ne sont pas modifiés autrement. */
+async function releaseSource(companyId: Id, dossierId: Id, invoiceId: Id, session: ClientSession) {
+  const links = await PurchaseLink.find({ companyId, status: 'active', invoiceId }).session(session).lean();
+  const receipts = await GoodsReceipt.find({ companyId, importDossierId: dossierId, $or: [{ _id: { $in: links.map((l) => l.receiptId).filter(Boolean) as Id[] } }, { purchaseInvoiceId: invoiceId }, { 'lines.invoiceId': invoiceId }] }).select('_id status').session(session).lean();
+  const invoice = await PurchaseInvoice.findOne({ _id: invoiceId, companyId }).select('purchaseOrderId').session(session).lean();
+  const orderIds = [invoice?.purchaseOrderId, ...links.map((l) => l.orderId)].filter(Boolean) as Id[];
+  const unset = { $unset: { importDossierId: '' } };
+  await PurchaseInvoice.collection.updateOne({ _id: invoiceId, companyId, importDossierId: dossierId }, unset, { session });
+  await PurchaseOrder.collection.updateMany({ _id: { $in: orderIds }, companyId, importDossierId: dossierId }, unset, { session });
+  const ids = receipts.map((r) => r._id);
+  await GoodsReceipt.collection.updateMany({ _id: { $in: ids }, companyId, importDossierId: dossierId }, unset, { session });
+  await ProductSerial.updateMany({ companyId, receiptId: { $in: ids } }, { $unset: { importDossierId: '' } }, { session });
+  const validated = receipts.filter((r) => r.status === 'validated').map((r) => r._id);
+  if (validated.length) await syncMachines(companyId, validated, session, { reason: 'receipt' });
+}
 /** Abandon d'un dossier du nouveau suivi : aucun document rattaché ; les montants réservés sur les factures et dépenses sont libérés. */
 async function release(companyId: Id, f: Awaited<ReturnType<typeof getOwn>>, session: ClientSession) {
-  if (await hasDocuments(companyId, f._id)) throw new AppError(409, 'Retirez d’abord les documents d’achat rattachés au dossier', 'DOSSIER_HAS_DOCUMENTS');
+  if (f.sourceInvoiceId) await releaseSource(companyId, f._id, f.sourceInvoiceId, session);
+  if (await hasDocuments(companyId, f._id, session)) throw new AppError(409, 'Retirez d’abord les documents d’achat rattachés au dossier', 'DOSSIER_HAS_DOCUMENTS');
   for (const c of f.charges) if (c.source?.kind) await reserve(companyId, { kind: c.source.kind as 'expense', invoiceId: c.source.invoiceId, lineId: c.source.lineId, part: c.source.part as 'ht', expenseId: c.source.expenseId }, -(c.amountBaseMinor ?? 0), session);
 }
 export async function remove(companyId: Id, id: string) {

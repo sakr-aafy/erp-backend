@@ -210,6 +210,8 @@ const importFileSchema = new Schema({
   status: { type: String, enum: IMPORT_STATUSES, default: 'draft' },
   lines: [new Schema({ productId: oid('Product', true), reference: String, designation: String, quantity: { type: Number, required: true }, unitPriceMinor: { type: Number, required: true, min: 0 }, // en devise étrangère (plus petite unité)
     fobBaseMinor: { type: Number, default: 0 }, allocatedChargesMinor: { type: Number, default: 0 }, landedTotalMinor: { type: Number, default: 0 }, unitLandedMinor: { type: Number, default: 0 }, serials: [String],
+    /** Ligne de la facture d'achat source (dossier ouvert depuis une facture) : remise et net HT de la facture. */
+    sourceInvoiceLineId: Schema.Types.ObjectId, discountPct: Number, netHtMinor: Number,
     /** Valeurs douanières et logistiques de l'article À LA DATE d'ajout au dossier (instantané : une modification ultérieure de l'article ne change jamais un dossier). */
     customs: { type: new Schema({ supplierHsCode: String, tnHsCode: String, ddPct: Number, fodecPct: Number, rpdPct: Number, originCountry: String, provenanceCountry: String, specialRegulation: String, vatRateCode: String, capturedAt: Date }, { _id: false }) },
     packaging: { type: new Schema({ unitVolumeM3: Number, unitNetWeightKg: Number, unitGrossWeightKg: Number, packagingType: String, parcelCount: Number }, { _id: false }) } }, { _id: true })],
@@ -225,6 +227,8 @@ const importFileSchema = new Schema({
     fileId: Schema.Types.ObjectId, uploadedBy: oid('User'), uploadedByName: String,
     linked: { type: new Schema({ type: { type: String, enum: ['order', 'invoice', 'receipt', 'payment', 'fee'] }, id: Schema.Types.ObjectId, number: String }, { _id: false }) } }, { _id: true })],
   totals: new Schema({ fobBaseMinor: { type: Number, default: 0 }, chargesBaseMinor: { type: Number, default: 0 }, landedMinor: { type: Number, default: 0 }, basis: String }, { _id: false }),
+  /** Facture d'achat à l'origine du dossier. */
+  sourceInvoiceId: oid('PurchaseInvoice'),
   /** `flow: 2` : documents d'achat rattachés, réceptions indépendantes et finalisation du coût (aucune intégration au stock). */
   flow: Number, revision: Number, currentVersion: Number, finalizedAt: Date,
   originCountry: String, shippingCountry: String, supplierProformaRef: String, commercialRef: String, shipmentDate: Date, arrivalDate: Date, warehouseDate: Date,

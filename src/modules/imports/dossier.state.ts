@@ -66,7 +66,7 @@ export async function expectedItems(companyId: Id, f: Dossier, session?: ClientS
   const info = await logisticsOf(companyId, f, f.lines.map((l) => String(l.productId)), session);
   return f.lines.map((l) => { const p = info.get(String(l.productId));
     return { key: String((l as unknown as { _id: Id })._id), productId: String(l.productId), reference: l.reference ?? p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity,
-      purchaseMinor: toBase(c, mulQty(l.unitPriceMinor, l.quantity), f.currency, f.exchangeRate), netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [] }; });
+      purchaseMinor: toBase(c, l.netHtMinor ?? mulQty(l.unitPriceMinor, l.quantity), f.currency, f.exchangeRate) /* net de la facture source (remises) lorsqu'elle existe */, netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [] }; });
 }
 
 export interface Check { code: string; message: string }
