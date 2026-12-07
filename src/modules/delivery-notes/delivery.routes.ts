@@ -9,6 +9,7 @@ import { pdfOf } from '../sales/document.pdf.js';
 import * as svc from './delivery.service.js';
 import * as returns from './return.service.js';
 import * as v from './delivery.validator.js';
+import { withParty } from '../parties/party.ref.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
 const actor = (r: Request) => ({ userId: r.auth!.userId, name: r.auth!.name });
@@ -22,7 +23,7 @@ deliveryRoutes.get('/available-serials', can('deliveryNotes:view'), validate({ q
 deliveryRoutes.post('/', can('deliveryNotes:create'), validate({ body: v.deliveryBody }), h(async (req: Request, res: Response) => {
   const d = await svc.create(cid(req), uid(req), req.body, actor(req)); await audit(req, { action: 'create', resource: 'delivery-note', resourceId: d.id, meta: { number: d.number, source: d.source } }); res.status(201).json(d);
 }));
-deliveryRoutes.get('/:id', can('deliveryNotes:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.get(cid(req), pid(req)))));
+deliveryRoutes.get('/:id', can('deliveryNotes:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await withParty('customer', cid(req), await svc.get(cid(req), pid(req))))));
 deliveryRoutes.put('/:id', can('deliveryNotes:update'), validate({ params: idParam, body: v.deliveryBody }), h(async (req: Request, res: Response) => {
   const d = await svc.update(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'delivery-note', resourceId: d.id, meta: { number: d.number } }); res.json(d);
 }));

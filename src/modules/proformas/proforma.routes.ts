@@ -11,6 +11,7 @@ import { pdfOf } from '../sales/document.pdf.js';
 import * as svc from './proforma.service.js';
 import * as cycle from './proforma.cycle.js';
 import * as v from './proforma.validator.js';
+import { withParty } from '../parties/party.ref.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
 const actor = (r: Request) => ({ userId: r.auth!.userId, name: r.auth!.name });
@@ -21,7 +22,7 @@ proformaRoutes.get('/stats', can('proformas:view'), h(async (req: Request, res: 
 proformaRoutes.post('/', can('proformas:create'), validate({ body: v.proformaBody }), enforcePriceRules, h(async (req: Request, res: Response) => {
   const p = await svc.create(cid(req), uid(req), req.body, actor(req)); await audit(req, { action: 'create', resource: 'proforma', resourceId: p.id, meta: { number: p.number, totalTtcMinor: p.totals.totalTtcMinor } }); res.status(201).json(p);
 }));
-proformaRoutes.get('/:id', can('proformas:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.get(cid(req), pid(req)))));
+proformaRoutes.get('/:id', can('proformas:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await withParty('customer', cid(req), await svc.get(cid(req), pid(req))))));
 proformaRoutes.put('/:id', can('proformas:update'), validate({ params: idParam, body: v.proformaBody }), enforcePriceRules, h(async (req: Request, res: Response) => {
   const p = await svc.update(cid(req), pid(req), req.body); await audit(req, { action: 'update', resource: 'proforma', resourceId: p.id, meta: { number: p.number, totalTtcMinor: p.totals.totalTtcMinor } }); res.json(p);
 }));

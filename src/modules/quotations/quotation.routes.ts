@@ -14,6 +14,7 @@ import { Customer } from '../../models/customer.model.js';
 import * as activity from './quotation.activity.js';
 import * as svc from './quotation.service.js';
 import * as v from './quotation.validator.js';
+import { withParty } from '../parties/party.ref.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
 const actor = (r: Request): activity.Actor => ({ userId: r.auth!.userId, name: r.auth!.name });
@@ -25,7 +26,7 @@ quotationRoutes.post('/', can('quotations:create'), validate({ body: v.quotation
   const q = await svc.create(cid(req), uid(req), req.body, actor(req));
   await audit(req, { action: 'create', resource: 'quotation', resourceId: q.id, meta: { number: q.number, totalTtcMinor: q.totals.totalTtcMinor } }); res.status(201).json(q);
 }));
-quotationRoutes.get('/:id', can('quotations:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.get(cid(req), pid(req)))));
+quotationRoutes.get('/:id', can('quotations:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await withParty('customer', cid(req), await svc.get(cid(req), pid(req))))));
 quotationRoutes.get('/:id/activities', can('quotations:view'), validate({ params: idParam, query: v.activitiesQuery }), h(async (req: Request, res: Response) => {
   const q = await svc.getOwn(cid(req), pid(req)); // appartenance à la société
   res.json(await activity.list(cid(req), q._id, req.query as never));

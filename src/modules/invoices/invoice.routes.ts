@@ -15,6 +15,7 @@ import { idemOf } from '../../services/idempotency.js';
 import * as billing from './delivery-billing.js';
 import { correctCustomerDetails } from './customer-correction.js';
 import * as v from './invoice.validator.js';
+import { withParty } from '../parties/party.ref.js';
 
 const cid = (r: Request) => r.auth!.companyId; const uid = (r: Request) => r.auth!.userId; const pid = (r: Request) => r.params.id as string;
 const actor = (r: Request) => ({ userId: r.auth!.userId, name: r.auth!.name });
@@ -36,7 +37,7 @@ invoiceRoutes.post('/from-delivery-notes', can('invoices:create'), validate({ bo
 invoiceRoutes.post('/', can('invoices:create'), validate({ body: v.invoiceBody }), enforcePriceRules, h(async (req: Request, res: Response) => {
   const i = await svc.createDraft(cid(req), uid(req), req.body); await audit(req, { action: 'create', resource: 'invoice', resourceId: i.id, meta: { totalTtcMinor: i.totals.totalTtcMinor } }); res.status(201).json(i);
 }));
-invoiceRoutes.get('/:id', can('invoices:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.get(cid(req), pid(req)))));
+invoiceRoutes.get('/:id', can('invoices:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await withParty('customer', cid(req), await svc.get(cid(req), pid(req))))));
 // Facture issue de BL : prix convenus et verrouillés, les règles de prix de l’article ne s’appliquent pas une seconde fois
 const priceRulesUnlessDelivery = h(async (req: Request, res: Response, next: NextFunction) => {
   if (await Invoice.exists({ _id: pid(req), companyId: cid(req), origin: 'delivery' })) return next();
