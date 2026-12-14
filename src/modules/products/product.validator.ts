@@ -64,6 +64,7 @@ export const activityBody = z.object({
 export const activityUpdateBody = activityBody.partial().extend({ done: z.boolean().optional() }).strict();
 export const activityParams = z.object({ id: objectId, activityId: objectId });
 const dateQ = z.coerce.date().optional();
+export const costHistoryQuery = paginationQuery.pick({ page: true, limit: true });
 export const activitiesQuery = paginationQuery.pick({ page: true, limit: true }).extend({ kind: z.string().trim().max(30).optional(), from: dateQ, to: dateQ, open: boolQuery.optional() });
 export const transactionsQuery = paginationQuery.extend({
   group: z.enum(['purchases', 'sales', 'stock', 'imports']).optional(), type: z.string().trim().max(30).optional(), status: z.string().trim().max(30).optional(), from: dateQ, to: dateQ, warehouseId: objectId.optional(),

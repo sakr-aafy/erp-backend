@@ -11,6 +11,7 @@ import { actor, access } from './product.controller.js';
 import * as svc from './product.service.js';
 import * as stock from './product.stock.js';
 import * as tx from './product.transactions.js';
+import * as costing from './product.costing.js';
 import * as extra from './product.extra.js';
 import { MAX_DOC_BYTES } from '../customers/customer.files.js';
 import { Setting } from '../../models/setting.model.js';
@@ -61,6 +62,8 @@ productRoutes.get('/:id/stock', can('products:view', 'inventory:view'), validate
 productRoutes.put('/:id/stock-settings/:warehouseId', can('products:update', 'inventory:view'), validate({ params: v.stockParams, body: v.stockSettingBody }), h(async (req: Request, res: Response) => {
   const out = await stock.saveStockSetting(cid(req), pid(req), req.params.warehouseId as string, req.body, actor(req)); await audit(req, { action: 'stock-setting', resource: 'product', resourceId: pid(req), meta: { warehouseId: req.params.warehouseId, ...req.body } }); res.json(out);
 }));
+productRoutes.get('/:id/costing', can('products:view', 'costCalculation:view'), validate({ params: v.idParam }), h(async (req: Request, res: Response) => res.json(await costing.costing(cid(req), pid(req), perms(req)))));
+productRoutes.get('/:id/cost-history', can('products:view', 'costCalculation:view'), validate({ params: v.idParam, query: v.costHistoryQuery }), h(async (req: Request, res: Response) => res.json(await costing.costHistory(cid(req), pid(req), perms(req), req.query as never))));
 productRoutes.get('/:id/transactions', can('products:view'), validate({ params: v.idParam, query: v.transactionsQuery }), h(async (req: Request, res: Response) => res.json(await tx.transactions(cid(req), pid(req), perms(req), await baseCurrency(req), req.query as never))));
 productRoutes.get('/:id/transactions/export', can('products:view'), validate({ params: v.idParam, query: v.transactionsExportQuery }), h(async (req: Request, res: Response) => {
   const { format, ...q } = req.query as unknown as { format: 'xlsx' | 'csv' | 'pdf' } & Record<string, never>; const cur = await baseCurrency(req);
