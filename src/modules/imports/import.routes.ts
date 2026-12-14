@@ -10,6 +10,7 @@ import { boolQuery, objectId } from '../../utils/pagination.js';
 import { baseListQuery, idParam } from '../sales/document.http.js';
 import * as svc from './import.service.js';
 import * as ds from './dossier.service.js';
+import { costLine } from './costline.service.js';
 import * as source from './invoice.source.js';
 import * as customs from './customs.service.js';
 import { sources } from './fee.sources.js';
@@ -36,6 +37,7 @@ importRoutes.post('/from-invoice', can('imports:create', 'purchases:view'), vali
   res.status(r.replayed ? 200 : 201).json(f); }));
 importRoutes.get('/fee-sources', can('imports:update', 'purchases:view'), validate({ query: z.object({ q: z.string().trim().max(80).optional() }).strict() }), h(async (req: Request, res: Response) => res.json(await sources(cid(req), req.query as never, req.auth!.permissions.has('expenses:view')))));
 importRoutes.get('/:id/dossier', can('imports:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await ds.overview(cid(req), pid(req), req.auth!.permissions))));
+importRoutes.get('/:id/cost-lines/:key', can('imports:view', 'costCalculation:view'), validate({ params: z.object({ id: objectId, key: objectId }) }), h(async (req: Request, res: Response) => res.json(await costLine(cid(req), pid(req), String(req.params.key), req.auth!.permissions))));
 importRoutes.get('/:id/activities', can('imports:view'), validate({ params: idParam }), h(async (req: Request, res: Response) => res.json(await svc.activities(cid(req), pid(req)))));
 importRoutes.get('/:id/link-candidates', can('imports:update'), validate({ params: idParam, query: z.object({ type: z.enum(ds.LINK_TYPES) }).strict() }), (req, _res, next) => next(req.auth!.permissions.has((req.query as { type: string }).type === 'payment' ? 'treasury:view' : 'purchases:view') ? undefined : AppError.forbidden('Permission requise sur le document')), h(async (req: Request, res: Response) => res.json(await ds.candidates(cid(req), pid(req), (req.query as { type: ds.LinkType }).type))));
 const linkPermission: RequestHandler = (req, _res, next) => next(req.auth!.permissions.has(req.body.type === 'payment' ? 'treasury:view' : 'purchases:view') ? undefined : AppError.forbidden(`Permission requise : ${req.body.type === 'payment' ? 'treasury:view' : 'purchases:view'}`));
