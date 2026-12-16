@@ -19,7 +19,7 @@ import { startOfDay } from '../../services/fiscal.service.js';
 import { minorInt } from '../parties/party.shared.js';
 import { currencies, toBase } from '../purchases/purchase.money.js';
 import { resolveRate } from './import.service.js';
-import { dossierState, latestFinalization, shipmentRows, storeTotals, type Charge, type Dossier, type ReceivedItem } from './dossier.state.js';
+import { dossierState, latestFinalization, shipmentRows, storeTotals, type Charge, type Dossier, type ReceivedItem, dutiesOutsideCustoms, taxView, feeOf } from './dossier.state.js';
 import { reserve, dossiersUsing, type FeeSource } from './fee.sources.js';
 import { FEE_CATEGORIES, FEE_LABELS, METHODS, METHOD_LABELS, TREATMENT_REQUIRED, TREATMENTS, TREATMENT_LABELS, split, type CostLine, type FeeCategory } from './landed.calc.js';
 import { syncMachines } from '../machines/machine.sync.js';
@@ -251,7 +251,7 @@ async function settle(companyId: Id, userId: Id, id: string, mode: 'final' | 'ad
   const appliedMinor = lines.reduce((s, l) => s + l.appliedMinor, 0); const varianceMinor = lines.reduce((s, l) => s + l.varianceMinor, 0);
   const [snapshot] = await ImportFinalization.create([{ companyId, importFileId: f._id, version, kind: mode, userId, userName: await userName(userId, session), note: b.note, acknowledged: warnings,
     lines, fees: (f.charges as unknown as Charge[]).map((c) => ({ id: String(c._id), category: c.type, label: c.label ?? null, amountMinor: c.amountMinor, currency: c.currency, exchangeRate: c.exchangeRate, amountBaseMinor: c.amountBaseMinor, method: c.allocation, treatment: c.treatment ?? 'capitalized',
-      source: c.source?.kind ? { kind: c.source.kind, number: c.source.number, label: c.source.label } : null, manual: c.manual ?? [], direct: c.direct ?? null, new: !c.version })),
+      source: c.source?.kind ? { kind: c.source.kind, number: c.source.number, label: c.source.label } : null, manual: c.manual ?? [], manualLines: c.manualLines ?? [], direct: c.direct ?? null, new: !c.version })),
     totals: state.result.totals, customs: f.toObject().customsCalc?.confirmed ?? undefined, appliedMinor, varianceMinor }] as never[], { session });
   for (const c of f.charges as unknown as Charge[]) if (!c.version) c.version = version;
   f.currentVersion = version; if (mode === 'final') { f.status = 'finalized'; f.finalizedAt = new Date(); }
@@ -300,9 +300,10 @@ export async function overview(companyId: Id, id: string, perms: ReadonlySet<str
   const last = finals[0];
   // CMP actuel de chaque article, présenté à côté du coût du dossier (ce sont deux grandeurs distinctes)
   const cmp = new Map((await Product.find({ companyId, _id: { $in: state.result.lines.map((l) => l.productId) } }).select('costPriceMinor').lean()).map((p) => [String(p._id), p.costPriceMinor ?? null]));
-  const lines = state.result.lines.map((l) => {
+  const taxes = taxView(state.result.lines, (f.charges as unknown as Charge[]).map((c) => ({ id: String(c._id), category: c.type, sourceKind: c.source?.kind ?? null, fee: feeOf(c) })));
+  const lines = state.result.lines.map((l, k) => {
     const snap = (last?.lines as SnapshotLine[] | undefined)?.find((x) => x.key === l.key);
-    return { ...l, receiptId: (l as unknown as ReceivedItem).receiptId ?? null, receiptNumber: (l as unknown as ReceivedItem).receiptNumber ?? null, originCurrency: (l as unknown as ReceivedItem).originCurrency ?? f.currency,
+    return { ...l, ...taxes[k]!, receiptId: (l as unknown as ReceivedItem).receiptId ?? null, receiptNumber: (l as unknown as ReceivedItem).receiptNumber ?? null, originCurrency: (l as unknown as ReceivedItem).originCurrency ?? f.currency,
       originUnitPriceMinor: (l as unknown as ReceivedItem).originUnitPriceMinor ?? f.lines.find((x) => String((x as unknown as { _id: Id })._id) === l.key)?.unitPriceMinor ?? null, finalizedTotalMinor: snap?.totalMinor ?? null, cmpMinor: perms.has('costCalculation:view') ? cmp.get(l.productId) ?? null : null };
   });
   return {
@@ -314,6 +315,10 @@ export async function overview(companyId: Id, id: string, perms: ReadonlySet<str
       paid: perms.has('treasury:view') ? { debitedMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + (p.advance && p.attached ? p.debitedMinor : p.onDossierMinor && p.amountMinor ? Math.round(p.debitedMinor * Math.min(1, p.onDossierMinor / p.amountMinor)) : 0), 0),
         fxMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + p.fxMinor, 0), bankFeesMinor: paymentRows.filter((p) => p.status === 'active').reduce((s, p) => s + p.bankFeesMinor, 0), advancesAvailableMinor: paymentRows.reduce((s, p) => s + p.availableMinor, 0) } : null,
       appliedMinor: finals.reduce((s, x) => s + (x.appliedMinor ?? 0), 0), varianceMinor: finals.reduce((s, x) => s + (x.varianceMinor ?? 0), 0) },
+    dutiesOutsideCustoms: dutiesOutsideCustoms(lean),
+    /** Totaux du pied de tableau, par colonne. */
+    columns: lines.reduce((t, l) => ({ purchaseMinor: t.purchaseMinor + l.purchaseMinor, directMinor: t.directMinor + l.directShownMinor, sharedMinor: t.sharedMinor + l.sharedShownMinor, dutiesTotalMinor: t.dutiesTotalMinor + l.dutiesTotalMinor, dutiesRecoverableMinor: t.dutiesRecoverableMinor + l.dutiesRecoverableMinor, dutiesIncorporatedMinor: t.dutiesIncorporatedMinor + l.dutiesIncorporatedMinor, totalMinor: t.totalMinor + l.totalMinor }),
+      { purchaseMinor: 0, directMinor: 0, sharedMinor: 0, dutiesTotalMinor: 0, dutiesRecoverableMinor: 0, dutiesIncorporatedMinor: 0, totalMinor: 0 }),
     quantities: state.quantities, shipment: await shipmentRows(companyId, lean, state.quantities), lines, fees: (f.charges as unknown as Charge[]).map(feeDto), issues: state.result.issues, blockers: f.status === 'finalized' ? [] : state.blockers, warnings: f.status === 'finalized' ? state.warnings.filter((w) => (f.charges as unknown as Charge[]).some((c) => !c.version && w.code.endsWith(String(c._id)))) : state.warnings,
     documents: view ? { orders: rows('order', orders), invoices: rows('invoice', invoices), receipts: rows('receipt', receipts) } : null, payments: perms.has('treasury:view') ? paymentRows : null,
     finalizations: finals.map((x) => ({ version: x.version, kind: x.kind, at: (x as unknown as { createdAt: Date }).createdAt, userName: x.userName ?? '', totals: x.totals, appliedMinor: x.appliedMinor ?? 0, varianceMinor: x.varianceMinor ?? 0, acknowledged: x.acknowledged, note: x.note ?? null })),

@@ -14,8 +14,9 @@ import { Product } from '../../models/product.model.js';
 import { AppError } from '../../utils/errors.js';
 import { pctOf } from '../../services/calculation.service.js';
 import * as products from '../products/product.service.js';
+import { unitRecap } from './costline.recap.js';
 import { costing } from '../products/product.costing.js';
-import { dossierState, type Charge, type Dossier, type ReceivedItem } from './dossier.state.js';
+import { dossierState, feeOf, isDutyCharge, taxView, type Charge, type Dossier, type ReceivedItem } from './dossier.state.js';
 import { TAX_LABELS } from './customs.calc.js';
 import { DUTY_CATEGORIES, FEE_LABELS, METHOD_LABELS, TREATMENT_LABELS, type CostLine, type FeeCategory, type Method, type Treatment } from './landed.calc.js';
 
@@ -26,9 +27,9 @@ type Line = CostLine & Partial<ReceivedItem> & { appliedMinor?: number; variance
 
 /** Frais normalisé, qu'il vienne du dossier (calcul courant) ou de l'instantané de finalisation. */
 interface Fee { id: string; category: string; label: string; amountMinor: number; currency: string; exchangeRate: number; amountBaseMinor: number; method: string; treatment: Treatment;
-  manual: { productId: string; amountMinor: number }[]; direct: { productId: string | null; serial: string | null } | null; }
+  manual: { productId: string; amountMinor: number }[]; manualLines: { lineId: string; productId: string; amountMinor: number }[]; sourceKind: string | null; direct: { productId: string | null; serial: string | null } | null; }
 const feeFrom = (c: Any, id: string, category: string, method: string): Fee => ({ id, category, label: String(c.label || FEE_LABELS[category as FeeCategory] || category), amountMinor: n(c.amountMinor), currency: String(c.currency ?? ''), exchangeRate: n(c.exchangeRate),
-  amountBaseMinor: n(c.amountBaseMinor), method, treatment: (c.treatment ?? 'capitalized') as Treatment, manual: ((c.manual ?? []) as Any[]).map((m) => ({ productId: String(m.productId), amountMinor: n(m.amountMinor) })), direct: c.direct ? { productId: sid(c.direct.productId), serial: c.direct.serial ?? null } : null });
+  amountBaseMinor: n(c.amountBaseMinor), manualLines: ((c.manualLines ?? []) as Any[]).map((m) => ({ lineId: String(m.lineId), productId: String(m.productId), amountMinor: n(m.amountMinor) })), sourceKind: (c.source?.kind ?? null) as string | null, method, treatment: (c.treatment ?? 'capitalized') as Treatment, manual: ((c.manual ?? []) as Any[]).map((m) => ({ productId: String(m.productId), amountMinor: n(m.amountMinor) })), direct: c.direct ? { productId: sid(c.direct.productId), serial: c.direct.serial ?? null } : null });
 
 /** Base de répartition utilisée par le moteur pour ce frais : total, part de la ligne et unité. */
 function basisOf(fee: Fee, items: Line[], line: Line): { unit: string; total: number; own: number; label: string } | null {
@@ -51,16 +52,18 @@ function shareOf(fee: Fee, items: Line[], line: Line) {
   const hors = fee.treatment !== 'capitalized';
   const shareMinor = hors ? 0 : n(line.byFee.find((b) => b.feeId === fee.id)?.amountMinor);
   let basis = hors ? null : basisOf(fee, items, line);
-  let steps: { manualProductMinor: number; quantity: number; productQuantity: number } | null = null;
+  let steps: { manualProductMinor: number; quantity: number; productQuantity: number; dossierLineId: string | null } | null = null;
   if (!hors && (fee.method === 'manual' || (fee.method === 'direct' && !fee.direct?.serial))) {
-    const productQuantity = items.filter((i) => i.productId === line.productId).reduce((s, i) => s + i.quantity, 0);
-    const manualProductMinor = fee.method === 'manual' ? fee.manual.filter((m) => m.productId === line.productId).reduce((s, m) => s + m.amountMinor, 0) : fee.direct?.productId === line.productId ? fee.amountBaseMinor : 0;
-    steps = { manualProductMinor, quantity: line.quantity, productQuantity };
+    const ofProduct = items.filter((i) => i.productId === line.productId);
+    const byLine = fee.method === 'manual' && !!fee.manualLines.length && !!line.dossierLineId && ofProduct.every((i) => i.dossierLineId) && fee.manualLines.some((m) => m.lineId === line.dossierLineId);
+    const productQuantity = ofProduct.filter((i) => !byLine || i.dossierLineId === line.dossierLineId).reduce((s, i) => s + i.quantity, 0);
+    const manualProductMinor = byLine ? fee.manualLines.filter((m) => m.lineId === line.dossierLineId).reduce((s, m) => s + m.amountMinor, 0) : fee.method === 'manual' ? fee.manual.filter((m) => m.productId === line.productId).reduce((s, m) => s + m.amountMinor, 0) : fee.direct?.productId === line.productId ? fee.amountBaseMinor : 0;
+    steps = { manualProductMinor, quantity: line.quantity, productQuantity, dossierLineId: byLine ? line.dossierLineId! : null };
   }
   const exact = basis ? (basis.total ? (fee.amountBaseMinor * basis.own) / basis.total : 0) : steps ? (steps.productQuantity ? (steps.manualProductMinor * steps.quantity) / steps.productQuantity : 0) : null;
   return { id: fee.id, category: fee.category, label: fee.label, amountMinor: fee.amountMinor, currency: fee.currency, exchangeRate: fee.exchangeRate, amountBaseMinor: fee.amountBaseMinor, method: fee.method, methodLabel: METHOD_LABELS[fee.method as Method] ?? fee.method,
     treatment: fee.treatment, treatmentLabel: TREATMENT_LABELS[fee.treatment], /** Présenté dans la section douane (droits, taxes, frais de douane dont RPD). */
-    duty: DUTY_CATEGORIES.includes(fee.category) || fee.category === 'customs_fees',
+    duty: isDutyCharge(fee.category, fee.sourceKind),
     /** Colonne du tableau principal qui porte ce montant (celle du moteur). */
     column: DUTY_CATEGORIES.includes(fee.category) ? ('duties' as const) : fee.method === 'direct' ? ('direct' as const) : ('shared' as const), shareMinor, basis, steps, directSerial: fee.direct?.serial ?? null,
     pct: !hors && fee.amountBaseMinor ? Math.round((shareMinor / fee.amountBaseMinor) * 10000) / 100 : null, roundingMinor: exact === null || hors ? 0 : shareMinor - Math.round(exact) };
@@ -119,9 +122,11 @@ export async function costLine(companyId: Id, id: string, key: string, perms: Re
   const confirmed = (snap?.customs ?? f.customsCalc?.confirmed ?? null) as Any | null;
   const dossierLines = (f.lines as unknown as Any[]).filter((l) => String(l.productId) === line.productId);
   const customsLines = confirmed ? (confirmed.lines as Any[]).map((c) => ({ c, d: dossierLines.find((l) => String(l._id) === c.key) })).filter((x) => x.d).map(({ c, d }) => ({
-    lineId: c.key, position: c.position, tnHsCode: d!.customs?.tnHsCode ?? null, quantity: d!.quantity, amountForeignMinor: c.amountMinor, baseMinor: c.baseMinor, ddPct: c.ddPct, ddMinor: c.dd, fodecPct: c.fodecPct, fodecMinor: c.fodec,
+    lineId: c.key, linked: !!line.dossierLineId && c.key === line.dossierLineId, position: c.position, tnHsCode: d!.customs?.tnHsCode ?? null, quantity: d!.quantity, amountForeignMinor: c.amountMinor, baseMinor: c.baseMinor, ddPct: c.ddPct, ddMinor: c.dd, fodecPct: c.fodecPct, fodecMinor: c.fodec,
     tvaBaseMinor: c.baseMinor + c.dd + c.fodec, tvaPct: c.tvaPct, tvaMinor: c.tva, tvaCheckMinor: pctOf(c.baseMinor + c.dd + c.fodec, c.tvaPct), rpdPct: c.rpdPct, rpdMinor: c.rpd, totalMinor: c.total })) : [];
   const taxes = shares.filter((s) => s.duty);
+  const engineFees = fees.map((x) => ({ id: x.id, category: x.category, sourceKind: x.sourceKind, fee: feeOf({ _id: x.id, type: x.category, label: x.label, amountBaseMinor: x.amountBaseMinor, allocation: x.method, treatment: x.treatment, manual: x.manual, manualLines: x.manualLines, direct: x.direct } as unknown as Charge) }));
+  const taxLine = taxView(items, engineFees)[items.indexOf(line)]!;
   const sumOf = (list: typeof taxes) => list.reduce((a, s) => a + s.amountBaseMinor, 0);
 
   const sheet = await products.get(companyId, line.productId, { purchase: true, cost: true, customs: true, stock: false }).catch(() => null) as Any | null;
@@ -135,8 +140,12 @@ export async function costLine(companyId: Id, id: string, key: string, perms: Re
   const round = (x: number | null | undefined, q: number) => (x == null ? null : Math.round(x * q * 1e6) / 1e6);
   const masse = (v: number | null | undefined) => ({ unit: v ?? null, total: round(v, line.quantity) });
 
+  const recap = unitRecap({ items, index: items.indexOf(line), fees: engineFees, shares, quantity: line.quantity, purchaseMinor: line.purchaseMinor, totalMinor: line.totalMinor, unitMinor: line.unitMinor, customsLines,
+    differences: confirmed ? Object.entries(TAX_LABELS).filter(([t]) => confirmed.amounts?.[t] !== confirmed.calculated?.[t]).map(([t, label]) => ({ label, calculatedMinor: n(confirmed.calculated?.[t]), retainedMinor: n(confirmed.amounts?.[t]) })) : [], reason: confirmed?.reason ?? null,
+    netForeignMinor, unitPriceMinor: line.originUnitPriceMinor ?? own?.unitPriceMinor ?? null, discountPct: first?.discountPct ?? own?.discountPct ?? null });
+
   return {
-    key, dossier: { id: String(doc._id), number: doc.number, status: f.status, currency: f.currency, exchangeRate: f.exchangeRate, originCountry: (f as Any).originCountry ?? null, supplier: { id: String(f.supplierId), name: f.supplier?.name ?? null } },
+    key, recap, dossier: { id: String(doc._id), number: doc.number, status: f.status, currency: f.currency, exchangeRate: f.exchangeRate, originCountry: (f as Any).originCountry ?? null, supplier: { id: String(f.supplierId), name: f.supplier?.name ?? null } },
     basis, version: snap?.version ?? null, calculatedAt: snap ? (snap as unknown as { createdAt: Date }).createdAt : null,
     /** Valeur courante du tableau lorsqu'elle diffère de la version définitive (frais en attente de régularisation). */
     pendingTotalMinor: snap && current && current.totalMinor !== line.totalMinor ? current.totalMinor : null,
@@ -157,7 +166,7 @@ export async function costLine(companyId: Id, id: string, key: string, perms: Re
     fees: shares.filter((s) => !s.duty), duties: taxes,
     customs: { confirmed: confirmed ? { at: confirmed.at, userName: confirmed.userName, totalValueMinor: confirmed.totalValueMinor, rpdMinimumMinor: confirmed.rpdMinimumMinor, declarationNumber: confirmed.declarationNumber ?? null, reason: confirmed.reason ?? null,
         differences: Object.keys(TAX_LABELS).filter((t) => confirmed.amounts?.[t] !== confirmed.calculated?.[t]).map((t) => ({ label: TAX_LABELS[t as keyof typeof TAX_LABELS], calculatedMinor: confirmed.calculated?.[t], retainedMinor: confirmed.amounts?.[t] })) } : null,
-      lines: customsLines, totals: { capitalizedMinor: sumOf(taxes.filter((s) => s.treatment === 'capitalized')), recoverableMinor: sumOf(taxes.filter((s) => s.treatment === 'recoverable')), lineMinor: taxes.reduce((a, s) => a + s.shareMinor, 0) } },
+      lines: customsLines, totals: { ...taxLine, capitalizedMinor: sumOf(taxes.filter((s) => s.treatment === 'capitalized')), recoverableMinor: sumOf(taxes.filter((s) => s.treatment === 'recoverable')), lineMinor: taxes.reduce((a, s) => a + s.shareMinor, 0) } },
     product: { count: same.length, quantity: sq, totalMinor: st, unitMinor: sq ? Math.round(st / sq) : null, lines: same.map((l) => ({ key: l.key, receiptNumber: l.receiptNumber ?? null, quantity: l.quantity, totalMinor: l.totalMinor, unitMinor: l.unitMinor })) },
     cmp: cmp.kind === 'product' ? cmp.cmp : null, versions,
   };

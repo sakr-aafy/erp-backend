@@ -135,7 +135,8 @@ export async function confirm(companyId: Id, userId: Id, id: string, b: z.infer<
       const own = res.lines.map((l) => l[t]!); const parts = allocateProportional(amounts[t], own.some((x) => x > 0) ? own : res.lines.map((l) => l.baseMinor!));
       const byProduct = new Map<string, number>(); parts.forEach((p, i) => byProduct.set(productIds[i]!, (byProduct.get(productIds[i]!) ?? 0) + p));
       return { type: FEE_OF[t], label: `${TAX_LABELS[t]} — calcul de dédouanement`, amountMinor: amounts[t], currency: c.base, exchangeRate: 1, rateDate: now, amountBaseMinor: amounts[t], date: f.customsInfo?.declarationDate ?? now, allocation: 'manual',
-        manual: [...byProduct].filter(([, v]) => v).map(([productId, amountMinor]) => ({ productId, amountMinor })), treatment: t === 'tva' ? b.vatTreatment : 'capitalized', source: { kind: 'customs_calc', number: number ?? undefined, label: 'Calcul de dédouanement' }, createdBy: userId };
+        manual: [...byProduct].filter(([, v]) => v).map(([productId, amountMinor]) => ({ productId, amountMinor })),
+        manualLines: parts.map((amountMinor, i) => ({ lineId: res.lines[i]!.key, productId: productIds[i]!, amountMinor })).filter((x) => x.amountMinor), treatment: t === 'tva' ? b.vatTreatment : 'capitalized', source: { kind: 'customs_calc', number: number ?? undefined, label: 'Calcul de dédouanement' }, createdBy: userId };
     });
     f.set('charges', [...charges.filter((x) => x.source?.kind !== 'customs_calc'), ...fees]);
     f.set('customsCalc.confirmed', { at: now, userId: String(userId), userName: await userName(userId, session), hash: s.hash, vatTreatment: b.vatTreatment ?? null, calculated, amounts, reason: changed.length ? reason : null,

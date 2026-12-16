@@ -222,6 +222,7 @@ const importFileSchema = new Schema({
     /** Nouveau suivi : traitement (absent = incorporé), cible, répartition manuelle, source financière existante, version qui l'a figé. */
     treatment: { type: String, enum: TREATMENTS }, direct: { type: new Schema({ productId: oid('Product'), serial: String }, { _id: false }) },
     manual: { type: [new Schema({ productId: oid('Product', true), amountMinor: Number }, { _id: false })], default: undefined },
+    manualLines: { type: [new Schema({ lineId: Schema.Types.ObjectId, productId: oid('Product', true), amountMinor: Number }, { _id: false })], default: undefined },
     source: { type: new Schema({ kind: { type: String, enum: ['purchase_invoice', 'expense', 'customs_calc'] }, invoiceId: oid('PurchaseInvoice'), lineId: Schema.Types.ObjectId, part: { type: String, enum: ['ht', 'vat'] }, expenseId: oid('Expense'), number: String, label: String, supplierId: oid('Supplier') }, { _id: false }) },
     justification: String, version: Number, correctsId: Schema.Types.ObjectId, createdBy: oid('User') }, { _id: true })],
   documents: [new Schema({ name: { type: String, required: true }, kind: { type: String, default: 'other' }, status: { type: String, enum: ['pending', 'received'], default: 'pending' }, fileName: String, storedName: String, mime: String, size: Number, uploadedAt: Date,

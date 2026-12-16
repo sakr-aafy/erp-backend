@@ -10,7 +10,7 @@ import { needsDimensionReview } from '../products/product.pricing.js';
 import { currencies, toBase } from '../purchases/purchase.money.js';
 import { mulQty } from '../../services/calculation.service.js';
 import { customsBaseOf, customsState, isFrozen } from './customs.state.js';
-import { computeLanded, FEE_LABELS, type CostFee, type CostItem, type FeeCategory, type LandedResult, type Method, type Treatment } from './landed.calc.js';
+import { computeLanded, DUTY_CATEGORIES, FEE_LABELS, METHOD_LABELS, type CostFee, type CostItem, type FeeCategory, type LandedResult, type Method, type Treatment } from './landed.calc.js';
 
 type Id = Types.ObjectId; export type Dossier = ImportFileDoc & { _id: Id };
 export type Charge = Dossier['charges'][number] & { _id: Id };
@@ -24,7 +24,18 @@ export interface ReceivedItem extends CostItem {
 
 export const feeOf = (c: Charge): CostFee => ({ id: String(c._id), category: c.type, label: c.label ?? undefined, amountBaseMinor: c.amountBaseMinor ?? 0, method: c.allocation as Method, treatment: (c.treatment ?? 'capitalized') as Treatment,
   direct: c.direct ? { productId: c.direct.productId ? String(c.direct.productId) : undefined, serial: c.direct.serial ?? undefined } : undefined,
-  manual: c.manual?.length ? c.manual.map((m) => ({ productId: String(m.productId), amountMinor: m.amountMinor ?? 0 })) : undefined });
+  manual: c.manual?.length ? c.manual.map((m) => ({ productId: String(m.productId), amountMinor: m.amountMinor ?? 0 })) : undefined,
+  manualLines: c.manualLines?.length ? c.manualLines.map((m) => ({ lineId: String(m.lineId), productId: String(m.productId), amountMinor: m.amountMinor ?? 0 })) : undefined });
+
+/** Ligne du dossier d'une marchandise reçue : lien direct, ligne de facture source, article à ligne unique, sinon prix d'achat unique. */
+function dossierLineOf(f: Dossier, productId: string, importLineId: unknown, invoiceLineId: unknown, unitPriceMinor: number | null): string | null {
+  const id = (l: unknown) => String((l as { _id: Id })._id);
+  const mine = f.lines.filter((l) => String(l.productId) === productId);
+  const only = (list: typeof mine) => (list.length === 1 ? id(list[0]) : null);
+  return (importLineId ? only(mine.filter((l) => id(l) === String(importLineId))) : null)
+    ?? (invoiceLineId ? only(mine.filter((l) => l.sourceInvoiceLineId && String(l.sourceInvoiceLineId) === String(invoiceLineId))) : null)
+    ?? only(mine) ?? (unitPriceMinor === null ? null : only(mine.filter((l) => l.unitPriceMinor === unitPriceMinor)));
+}
 
 interface Logistic { netWeightKg?: number | null | undefined; grossWeightKg?: number | null | undefined; volumeM3?: number | null | undefined }
 /**
@@ -69,6 +80,7 @@ export async function receivedItems(companyId: Id, f: Dossier, session?: ClientS
     const p = info.get(String(l.productId));
     out.push({ key: lineId, receiptLineId: lineId, receiptId: String(r._id), receiptNumber: r.number, receiptDate: r.receiptDate, warehouseId: String(r.warehouseId), productId: String(l.productId), reference: p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity, purchaseMinor,
       netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [...(l.serials ?? [])], customsBaseMinor: base({ sourceInvoiceLineId: String(l.invoiceLineId ?? first?.invoiceLineId ?? '') || null, productId: String(l.productId) }, l.quantity), invoicedQty: l.invoicedQty ?? 0,
+      dossierLineId: dossierLineOf(f, String(l.productId), l.importLineId, l.invoiceLineId ?? first?.invoiceLineId, il?.unitPriceMinor ?? l.valuation?.unitPriceMinor ?? null),
       originCurrency: inv?.currency ?? l.valuation?.currency ?? null, originUnitPriceMinor: il?.unitPriceMinor ?? l.valuation?.unitPriceMinor ?? null, originRate: inv?.exchangeRate ?? l.valuation?.rate ?? null });
   }
   return out;
@@ -80,9 +92,14 @@ export async function expectedItems(companyId: Id, f: Dossier, session?: ClientS
   const info = await logisticsOf(companyId, f, f.lines.map((l) => String(l.productId)), session);
   const base = customsBaseOf(await customsState(companyId, f, session));
   return f.lines.map((l) => { const p = info.get(String(l.productId));
-    return { customsBaseMinor: base({ lineId: String((l as unknown as { _id: Id })._id), productId: String(l.productId) }, l.quantity), key: String((l as unknown as { _id: Id })._id), productId: String(l.productId), reference: l.reference ?? p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity,
+    return { dossierLineId: String((l as unknown as { _id: Id })._id), customsBaseMinor: base({ lineId: String((l as unknown as { _id: Id })._id), productId: String(l.productId) }, l.quantity), key: String((l as unknown as { _id: Id })._id), productId: String(l.productId), reference: l.reference ?? p?.reference ?? '', designation: l.designation ?? p?.name ?? '', unit: p?.unit ?? '', quantity: l.quantity,
       purchaseMinor: toBase(c, l.netHtMinor ?? mulQty(l.unitPriceMinor, l.quantity), f.currency, f.exchangeRate) /* net de la facture source (remises) lorsqu'elle existe */, netWeightKg: p?.netWeightKg, grossWeightKg: p?.grossWeightKg, volumeM3: p?.volumeM3, serials: [] }; });
 }
+
+/** Droits et taxes incorporés au coût sans passer par le calcul de dédouanement, et répartis globalement. */
+export const dutiesOutsideCustoms = (f: Dossier) => (f.charges as unknown as Charge[])
+  .filter((c) => DUTY_CATEGORIES.includes(c.type) && c.source?.kind !== 'customs_calc' && !c.correctsId && (c.treatment ?? 'capitalized') === 'capitalized' && !['manual', 'direct'].includes(c.allocation as string))
+  .map((c) => ({ id: String(c._id), label: c.label || FEE_LABELS[c.type as FeeCategory], amountBaseMinor: c.amountBaseMinor ?? 0, methodLabel: METHOD_LABELS[c.allocation as Method], version: c.version ?? null }));
 
 export interface Check { code: string; message: string }
 export interface DossierState {
@@ -124,6 +141,7 @@ export async function dossierState(companyId: Id, f: Dossier, session?: ClientSe
   for (const c of charges) if (!c.source?.kind && !c.correctsId && (c.treatment ?? 'capitalized') === 'capitalized' && !c.justification && !proofs.includes(String(c._id)))
     warnings.push({ code: `UNSOURCED_FEE:${String(c._id)}`, message: `Frais « ${c.label || FEE_LABELS[c.type as FeeCategory]} » sans facture, dépense ni justificatif` });
   if (charges.some((c) => c.type === 'customs_duty') && !f.customsInfo?.declarationNumber) warnings.push({ code: 'NO_DECLARATION', message: 'Droits de douane saisis sans numéro de déclaration douanière' });
+  for (const c of f.customsCalc?.totalValueMinor ? dutiesOutsideCustoms(f) : []) if (!c.version) warnings.push({ code: `DUTY_OUTSIDE_CUSTOMS:${c.id}`, message: `« ${c.label} » ne vient pas du calcul de dédouanement : ce montant saisi est réparti entre tous les articles (${c.methodLabel.toLowerCase()}), sans tenir compte des taux de chaque article` });
   // Calcul de dédouanement : seuls les droits CONFIRMÉS sont dans les frais
   const confirmed = f.customsCalc?.confirmed as { hash?: string } | undefined;
   if (confirmed && !isFrozen(f) && (await customsState(companyId, f, session)).hash !== confirmed.hash) blockers.push({ code: 'CUSTOMS_STALE', message: 'Calcul de dédouanement modifié depuis sa confirmation : confirmez-le à nouveau' });
@@ -146,3 +164,22 @@ export async function storeTotals(companyId: Id, id: Id, session: ClientSession)
   await f.save({ session });
 }
 export const latestFinalization = (companyId: Id, importFileId: Id, session?: ClientSession) => ImportFinalization.findOne({ companyId, importFileId }).sort({ version: -1 }).session(session ?? null).lean();
+
+/** Une charge relève des droits et taxes : nature fiscale, ou montant issu du calcul de dédouanement (RPD compris). */
+export const isDutyCharge = (category: string, sourceKind: string | null | undefined) => DUTY_CATEGORIES.includes(category) || sourceKind === 'customs_calc';
+
+/**
+ * Lecture « droits et taxes » de chaque ligne de coût, pour l'affichage : incorporés (parts du moteur), récupérables (hors coût,
+ * ventilés par le même moteur) et quote-part débarrassée des montants douaniers (RPD). Ne change aucun coût.
+ */
+export function taxView(lines: LandedResult['lines'], charges: { id: string; category: string; sourceKind: string | null; fee: CostFee }[]) {
+  const duty = charges.filter((c) => isDutyCharge(c.category, c.sourceKind)); const ids = new Map(duty.map((c) => [c.id, c]));
+  const recoverable = computeLanded(lines, duty.filter((c) => c.fee.treatment === 'recoverable').map((c) => ({ ...c.fee, treatment: 'capitalized' as const }))).lines;
+  return lines.map((l, k) => {
+    let incorporated = 0; let fromShared = 0;
+    for (const b of l.byFee) { const c = ids.get(b.feeId); if (!c) continue; incorporated += b.amountMinor; if (!DUTY_CATEGORIES.includes(c.category) && c.fee.method !== 'direct') fromShared += b.amountMinor; }
+    const fromDirect = incorporated - fromShared - l.dutiesMinor;
+    const recoverableMinor = recoverable[k]!.feesMinor;
+    return { directShownMinor: l.directMinor - fromDirect, sharedShownMinor: l.sharedMinor - fromShared, dutiesIncorporatedMinor: incorporated, dutiesRecoverableMinor: recoverableMinor, dutiesTotalMinor: incorporated + recoverableMinor };
+  });
+}

@@ -33,11 +33,15 @@ export interface CostItem {
   /** Base douanière de la quantité (devise de base) ; absente tant que le calcul de dédouanement est incomplet. */
   customsBaseMinor?: number | null | undefined;
   serials: string[];
+  /** Ligne du dossier (ligne de dédouanement) dont provient la marchandise ; null si le rattachement n'est pas certain. */
+  dossierLineId?: string | null | undefined;
 }
 export interface CostFee {
   id: string; category: string; label?: string | undefined; amountBaseMinor: number; method: Method; treatment: Treatment;
   direct?: { productId?: string | undefined; serial?: string | undefined } | undefined;
   manual?: { productId: string; amountMinor: number }[] | undefined;
+  /** Droits et taxes du dédouanement : montant de chaque ligne du dossier. Absent sur les frais antérieurs, qui gardent la répartition par article. */
+  manualLines?: { lineId: string; productId: string; amountMinor: number }[] | undefined;
 }
 export interface Issue { code: string; feeId?: string | undefined; message: string }
 export interface SerialCost { serial: string; purchaseMinor: number; feesMinor: number; totalMinor: number }
@@ -94,6 +98,18 @@ function shareFee(items: CostItem[], fee: CostFee): Shares {
   }
   const manual = fee.manual ?? [];
   if (sum(manual.map((m) => m.amountMinor)) !== fee.amountBaseMinor) return bad('MANUAL_MISMATCH', `« ${name} » : la répartition manuelle ne totalise pas exactement le montant du frais`);
+  const lines = fee.manualLines ?? [];
+  if (lines.length && sum(lines.map((m) => m.amountMinor)) === fee.amountBaseMinor) {
+    // Le montant de chaque ligne de dédouanement va aux réceptions de CETTE ligne ; rattachement incertain : lignes de l'article
+    for (const m of lines) {
+      if (!m.amountMinor) continue;
+      const ofProduct = items.map((i, k) => (i.productId === m.productId ? k : -1)).filter((k) => k >= 0);
+      if (!ofProduct.length) return bad('TARGET_MISSING', `« ${name} » : un article du calcul de dédouanement n’est pas dans le dossier`);
+      const linked = ofProduct.every((k) => items[k]!.dossierLineId) ? ofProduct.filter((k) => items[k]!.dossierLineId === m.lineId) : [];
+      within(linked.length ? linked : ofProduct, m.amountMinor, out);
+    }
+    return { item: out, serial };
+  }
   for (const m of manual) {
     const at = items.map((i, k) => (i.productId === m.productId ? k : -1)).filter((k) => k >= 0);
     if (!at.length) { if (m.amountMinor) return bad('TARGET_MISSING', `« ${name} » : un article de la répartition manuelle n’est pas dans le dossier`); continue; }
