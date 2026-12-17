@@ -11,11 +11,11 @@ import { objectId } from '../../utils/pagination.js';
 import { withTransaction } from '../../utils/transaction.js';
 import { once, type Idem } from '../../services/idempotency.js';
 import { allocateProportional } from '../../services/calculation.service.js';
-import { currencies } from '../purchases/purchase.money.js';
+import { currencies, toBase } from '../purchases/purchase.money.js';
 import { dossier } from './dossier.service.js';
 import { storeTotals, type Charge, type Dossier } from './dossier.state.js';
 import { customsState, isFrozen, type CustomsState } from './customs.state.js';
-import { TAXES, TAX_LABELS, type Tax, type Taxes } from './customs.calc.js';
+import { computeCustoms, TAXES, TAX_LABELS, type Tax, type Taxes } from './customs.calc.js';
 import { FEE_LABELS, type FeeCategory } from './landed.calc.js';
 
 type Id = Types.ObjectId;
@@ -62,6 +62,18 @@ async function open(companyId: Id, id: string, revision: number | undefined, ses
 }
 const lean = (f: Doc) => f.toObject() as unknown as Dossier;
 
+/**
+ * Tant que la valeur en douane n'est pas saisie : mêmes taux et même calcul, sur le montant facturé converti au taux comptable
+ * du dossier. Affichage seul : jamais enregistré, jamais confirmé, sans effet sur les frais ni sur le coût de revient.
+ */
+async function estimateOf(companyId: Id, f: Dossier, s: CustomsState, session?: ClientSession) {
+  if (s.totalValueMinor !== null || isFrozen(f) || !(f.exchangeRate > 0) || !s.result.totalForeignMinor) return null;
+  const valueMinor = toBase(await currencies(companyId, session), s.result.totalForeignMinor, f.currency, f.exchangeRate);
+  if (!valueMinor) return null;
+  const e = computeCustoms(s.result.lines, valueMinor, s.totalForeignOverride, s.rpdMinimumMinor);
+  return { valueMinor, totals: e.totals, lines: Object.fromEntries(e.lines.map((l) => [l.key, { baseMinor: l.baseMinor, ddMinor: l.dd, fodecMinor: l.fodec, tvaMinor: l.tva, rpdMinor: l.rpd, totalMinor: l.total }])) };
+}
+
 async function dto(companyId: Id, f: Dossier, s: CustomsState, session?: ClientSession) {
   const invoice = f.sourceInvoiceId ? await PurchaseInvoice.findOne({ _id: f.sourceInvoiceId, companyId }).session(session ?? null).lean() : null;
   const r = s.result; const confirmed = (f.customsCalc?.confirmed ?? null) as null | { at: Date; userName: string; hash: string; vatTreatment: string; calculated: Taxes; amounts: Taxes; reason: string | null };
@@ -82,7 +94,7 @@ async function dto(companyId: Id, f: Dossier, s: CustomsState, session?: ClientS
     inputs: { totalValueMinor: s.totalValueMinor, totalForeignMinor: s.totalForeignOverride, customsRate: f.customsCalc?.customsRate ?? null, rpdMinimumMinor: s.rpdMinimumMinor, declared: s.declared, reason: f.customsCalc?.reason ?? null },
     linesForeignMinor: r.linesForeignMinor, totalForeignMinor: r.totalForeignMinor, unallocatedBaseMinor: r.unallocatedBaseMinor,
     lines: r.lines.map((l, i) => ({ ...s.lines[i]!, position: l.position, amountMinor: l.amountMinor, ddPct: l.ddPct, fodecPct: l.fodecPct, tvaPct: l.tvaPct, rpdPct: l.rpdPct, baseMinor: l.baseMinor, ddMinor: l.dd, fodecMinor: l.fodec, tvaMinor: l.tva, rpdMinor: l.rpd, totalMinor: l.total })),
-    totals: r.totals,
+    totals: r.totals, estimate: await estimateOf(companyId, f, s, session),
     comparison: TAXES.map((t) => ({ key: t, label: TAX_LABELS[t], calculatedMinor: r.totals[t], declaredMinor: s.declared[t] ?? null, gapMinor: s.declared[t] === undefined ? null : s.declared[t]! - r.totals[t] })),
     simulation: { lines: simulation, totals: { storageMinor: sim('storageMinor'), forwarderMinor: sim('forwarderMinor'), costExclVatMinor: sim('costExclVatMinor'), costInclVatMinor: sim('costInclVatMinor') } },
     issues: [...r.issues, ...(stale ? [{ code: 'STALE', message: 'Calcul modifié depuis sa confirmation : confirmez à nouveau pour mettre à jour les frais' }] : [])],
