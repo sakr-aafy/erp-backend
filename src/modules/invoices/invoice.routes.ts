@@ -29,7 +29,7 @@ invoiceRoutes.post('/payments/:id/cancel', can('invoices:validate'), validate({ 
 }));
 invoiceRoutes.get('/billable-deliveries', can('invoices:create'), can('deliveryNotes:view'), validate({ query: v.billableQuery }), h(async (req: Request, res: Response) => res.json(await billing.billable(cid(req), req.query as never))));
 invoiceRoutes.post('/from-delivery-notes/preview', can('invoices:create'), can('deliveryNotes:view'), validate({ body: v.fromDeliveryNotesBody }), h(async (req: Request, res: Response) => res.json(await billing.preview(cid(req), req.body))));
-invoiceRoutes.post('/from-delivery-notes', can('invoices:create'), validate({ body: v.fromDeliveryNotesBody }), h(async (req: Request, res: Response) => {
+invoiceRoutes.post('/from-delivery-notes', can('invoices:create'), can('deliveryNotes:view'), validate({ body: v.fromDeliveryNotesBody }), h(async (req: Request, res: Response) => {
   const items = await svc.createFromDeliveryNotes(cid(req), uid(req), req.body, actor(req));
   for (const i of items) await audit(req, { action: 'create', resource: 'invoice', resourceId: i.id, meta: { fromDeliveryNotes: i.deliveryNoteIds, mode: req.body.mode } });
   res.status(201).json(req.body.mode === 'individual' ? { items } : items[0]);
