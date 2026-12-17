@@ -62,6 +62,17 @@ async function open(companyId: Id, id: string, revision: number | undefined, ses
 }
 const lean = (f: Doc) => f.toObject() as unknown as Dossier;
 
+/** Simulation « tableur » : base douanière + droits + quote-parts du magasinage et du transitaire. Aucun effet sur le stock. */
+function simulate(f: Dossier, r: CustomsState['result']) {
+  const fees = (type: string) => (f.charges as unknown as Charge[]).filter((c) => c.type === type && (c.treatment ?? 'capitalized') === 'capitalized').reduce((a, c) => a + (c.amountBaseMinor ?? 0), 0);
+  const shares = (total: number) => (total > 0 && r.totals.baseMinor ? allocateProportional(total, [...r.lines.map((l) => l.baseMinor ?? 0), r.unallocatedBaseMinor]).slice(0, r.lines.length) : r.lines.map(() => 0));
+  const storage = shares(fees('storage')); const forwarder = shares(fees('forwarder'));
+  const lines = r.lines.map((l, i) => { const costExclVat = l.total === null ? null : l.baseMinor! + l.dd! + l.fodec! + l.rpd! + storage[i]! + forwarder[i]!;
+    return { lineId: l.key, reference: l.label, baseMinor: l.baseMinor, storageMinor: storage[i]!, forwarderMinor: forwarder[i]!, costExclVatMinor: costExclVat, costInclVatMinor: costExclVat === null ? null : costExclVat + l.tva! }; });
+  const sim = (k: 'storageMinor' | 'forwarderMinor' | 'costExclVatMinor' | 'costInclVatMinor') => lines.reduce((a, x) => a + (x[k] ?? 0), 0);
+  return { lines, totals: { storageMinor: sim('storageMinor'), forwarderMinor: sim('forwarderMinor'), costExclVatMinor: sim('costExclVatMinor'), costInclVatMinor: sim('costInclVatMinor') } };
+}
+
 /**
  * Tant que la valeur en douane n'est pas saisie : mêmes taux et même calcul, sur le montant facturé converti au taux comptable
  * du dossier. Affichage seul : jamais enregistré, jamais confirmé, sans effet sur les frais ni sur le coût de revient.
@@ -71,7 +82,7 @@ async function estimateOf(companyId: Id, f: Dossier, s: CustomsState, session?: 
   const valueMinor = toBase(await currencies(companyId, session), s.result.totalForeignMinor, f.currency, f.exchangeRate);
   if (!valueMinor) return null;
   const e = computeCustoms(s.result.lines, valueMinor, s.totalForeignOverride, s.rpdMinimumMinor);
-  return { valueMinor, totals: e.totals, lines: Object.fromEntries(e.lines.map((l) => [l.key, { baseMinor: l.baseMinor, ddMinor: l.dd, fodecMinor: l.fodec, tvaMinor: l.tva, rpdMinor: l.rpd, totalMinor: l.total }])) };
+  return { valueMinor, totals: e.totals, simulation: simulate(f, e), lines: Object.fromEntries(e.lines.map((l) => [l.key, { baseMinor: l.baseMinor, ddMinor: l.dd, fodecMinor: l.fodec, tvaMinor: l.tva, rpdMinor: l.rpd, totalMinor: l.total }])) };
 }
 
 async function dto(companyId: Id, f: Dossier, s: CustomsState, session?: ClientSession) {
@@ -79,13 +90,7 @@ async function dto(companyId: Id, f: Dossier, s: CustomsState, session?: ClientS
   const r = s.result; const confirmed = (f.customsCalc?.confirmed ?? null) as null | { at: Date; userName: string; hash: string; vatTreatment: string; calculated: Taxes; amounts: Taxes; reason: string | null };
   const stale = !!confirmed && confirmed.hash !== s.hash;
   const status = !r.complete ? 'incomplete' : confirmed && !stale ? 'confirmed' : stale || r.issues.length ? 'to_check' : 'computed';
-  // Simulation « tableur » : base douanière + droits + quote-parts du magasinage et du transitaire. Aucun effet sur le stock.
-  const fees = (type: string) => (f.charges as unknown as Charge[]).filter((c) => c.type === type && (c.treatment ?? 'capitalized') === 'capitalized').reduce((a, c) => a + (c.amountBaseMinor ?? 0), 0);
-  const shares = (total: number) => (total > 0 && r.totals.baseMinor ? allocateProportional(total, [...r.lines.map((l) => l.baseMinor ?? 0), r.unallocatedBaseMinor]).slice(0, r.lines.length) : r.lines.map(() => 0));
-  const storage = shares(fees('storage')); const forwarder = shares(fees('forwarder'));
-  const simulation = r.lines.map((l, i) => { const costExclVat = l.total === null ? null : l.baseMinor! + l.dd! + l.fodec! + l.rpd! + storage[i]! + forwarder[i]!;
-    return { lineId: l.key, reference: l.label, baseMinor: l.baseMinor, storageMinor: storage[i]!, forwarderMinor: forwarder[i]!, costExclVatMinor: costExclVat, costInclVatMinor: costExclVat === null ? null : costExclVat + l.tva! }; });
-  const sim = (k: 'storageMinor' | 'forwarderMinor' | 'costExclVatMinor' | 'costInclVatMinor') => simulation.reduce((a, x) => a + (x[k] ?? 0), 0);
+  const simulation = simulate(f, r);
   const existing = (f.charges as unknown as Charge[]).filter((c) => DUTY_TYPES.includes(c.type) && c.source?.kind !== 'customs_calc');
   return {
     revision: f.revision ?? 0, status, frozen: isFrozen(f), complete: r.complete,
@@ -96,7 +101,7 @@ async function dto(companyId: Id, f: Dossier, s: CustomsState, session?: ClientS
     lines: r.lines.map((l, i) => ({ ...s.lines[i]!, position: l.position, amountMinor: l.amountMinor, ddPct: l.ddPct, fodecPct: l.fodecPct, tvaPct: l.tvaPct, rpdPct: l.rpdPct, baseMinor: l.baseMinor, ddMinor: l.dd, fodecMinor: l.fodec, tvaMinor: l.tva, rpdMinor: l.rpd, totalMinor: l.total })),
     totals: r.totals, estimate: await estimateOf(companyId, f, s, session),
     comparison: TAXES.map((t) => ({ key: t, label: TAX_LABELS[t], calculatedMinor: r.totals[t], declaredMinor: s.declared[t] ?? null, gapMinor: s.declared[t] === undefined ? null : s.declared[t]! - r.totals[t] })),
-    simulation: { lines: simulation, totals: { storageMinor: sim('storageMinor'), forwarderMinor: sim('forwarderMinor'), costExclVatMinor: sim('costExclVatMinor'), costInclVatMinor: sim('costInclVatMinor') } },
+    simulation,
     issues: [...r.issues, ...(stale ? [{ code: 'STALE', message: 'Calcul modifié depuis sa confirmation : confirmez à nouveau pour mettre à jour les frais' }] : [])],
     existingFees: existing.map((c) => ({ id: String(c._id), label: c.label || FEE_LABELS[c.type as FeeCategory], amountBaseMinor: c.amountBaseMinor ?? 0 })),
     confirmation: confirmed ? { at: confirmed.at, userName: confirmed.userName, vatTreatment: confirmed.vatTreatment, calculated: confirmed.calculated, amounts: confirmed.amounts, reason: confirmed.reason, stale } : null,
